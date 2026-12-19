@@ -144,34 +144,41 @@ void FASTRUN CORE_timer_ISR() {
   // see OC_ADC.h for details; empirically (with current parameters), Scan_DMA() picks up new samples @ 5.55kHz
   OC::ADC::Scan_DMA();
 
-#ifdef AudioNoInterrupts
-  // suppress Audio when the core queue needs it more
-  if (CORE::get_queue_size() > IO_BUFFER_SIZE / 4)
-    AudioNoInterrupts();
-  else
-    AudioInterrupts();
-#endif
   // cap it at half (64 ticks, 3.6ms)
-  if (CORE::get_queue_size() <= IO_BUFFER_SIZE / 2) {
+  const size_t qsize = CORE::get_queue_size();
+  if (qsize < IO_BUFFER_SIZE / 2) {
     // Pin changes are tracked in separate ISRs, so depending on prio it might
     // need extra precautions. Note: This call is required to clear flags
     DigitalInputs::Scan();
 
     ++CORE::ticks;
     if (CORE::app_isr_enabled) {
-      // -- load the current frame
-      OC::app_switcher.LoadFrame(&io_frames[CORE::ticks & (IO_BUFFER_SIZE-1)]);
+      const uint32_t msk = IO_BUFFER_SIZE - 1; // same as modulo for pow2
+      const size_t l_frame = CORE::ticks & msk;
 
-      const size_t qsize = CORE::get_queue_size();
-      CORE::queue_max = max(CORE::queue_max, qsize);
+      // -- load the current frame, +1 to the queue
+      OC::app_switcher.LoadFrame(&io_frames[l_frame]);
+
+      CORE::queue_max = max(CORE::queue_max, qsize + 1);
       CONSTRAIN(CORE::queue_max, 1, IO_BUFFER_SIZE-2);
 
-      // -- send the latest frame that has been processed
+      size_t s_frame = (CORE::ticks - CORE::queue_max - 1) & msk;
+      // we can catch back up to realtime if the frame outputs haven't changed
+      if (qsize + 1 < CORE::queue_max
+        && (io_frames[s_frame] == io_frames[(s_frame - 1) & msk])) {
+        static int throttle = 0;
+        if (++throttle > 16) {
+          throttle = 0;
+          --CORE::queue_max;
+          s_frame = (s_frame + 1) & msk;
+        }
+      }
+      // -- send the latest (changed) frame that has been processed
       // Dynamic latency based on measured "high water mark" of the CORE event queue
       // This is normally very low unless/until the Audio ISR takes more time.
       // With audio block size = 128 samples, at 48kHz, this should max out at ~2.7ms
       // or 45 CORE ticks before things fall apart.
-      OC::app_switcher.SendFrame(&io_frames[(CORE::ticks - CORE::queue_max - 1) & (IO_BUFFER_SIZE-1)]);
+      OC::app_switcher.SendFrame(&io_frames[s_frame]);
     }
   } else // queue is full
     ++DEBUG::core_queue_overflow;
@@ -215,7 +222,7 @@ FLASHMEM __attribute__((noinline)) void BootMenu(const bool show) {
     if (x_held) choice = 2;
     if (y_held) choice = 3;
     if (choice > -1) {
-      if (OC::calibration_data.bootchoice() != choice) {
+      if (OC::calibration_data.bootchoice() != (uint32_t)choice) {
         OC::calibration_data.set_bootchoice(choice);
         if (z_held) {
           save = true;
@@ -499,18 +506,23 @@ FLASHMEM void setup() {
 #endif
 
   bool firstrun = false;
-  // use default global config file in LFS
-  firstrun = !PhzConfig::load_config();
+  // load global config file. try SD first, fallback to LFS.
+  // success indicates it is not our first time
+  firstrun = !(PhzConfig::load_config(PhzConfig::CONFIG_FILENAME, SD) || PhzConfig::load_config());
   if (firstrun) {
     // GLOBALS.CFG missing/corrupt: try the boot-time backup before the
     // ConfirmReset flow gets a chance to threaten a factory wipe.
     if (PhzConfig::load_config(PhzConfig::BACKUP_FILENAME)) {
       Serial.println("CONFIG: GLOBALS.CFG bad; restored from GLOBALS.BAK");
-      PhzConfig::save_config();  // re-materialize the primary from memory
+      // re-materialize the primary from memory
+      if (SDcard_Ready) PhzConfig::save_config(PhzConfig::CONFIG_FILENAME, SD);
+      else PhzConfig::save_config();
       firstrun = false;
     }
   } else {
-    PhzConfig::backup_config();  // known-good primary: refresh the backup
+    // known-good primary: refresh the backup
+    if (SDcard_Ready) PhzConfig::backup_config(SD);
+    else PhzConfig::backup_config();
   }
 
   // initialize apps
@@ -616,8 +628,7 @@ void SerialHandler() {
           unlocked = false;
           continue;
         case FOURCCS("hey."):
-          Serial.println(OC::Strings::greetings[random(4)]);
-          //Serial.println("Hello, person. Welcome to this place.");
+          Serial.println(OC::Strings::greetings[random(OC::Strings::num_greetings)]);
           continue;
         case FOURCCS("F*ck"):
           Serial.println("!! ERASING ALL FILES on LittleFS !!");
@@ -641,11 +652,12 @@ void SerialHandler() {
           OC::ui.Inject(UI::EVENT_MISC, UI::MISC_PRESET_LOAD, c - 33, 0);
           continue;
 
-        // TODO: overlaps with "Pew!" unlock phrase!
-        // luckily 'e' - 33 == 68, which is currently out-of-range...
-        case 'P': // preset save
-          OC::ui.Inject(UI::EVENT_MISC, UI::MISC_PRESET_SAVE, c - 33, 0);
-          continue;
+        // 'PPn' == preset save
+        case 'P':
+          if (cmd_bytes[2] == 'P') {
+            OC::ui.Inject(UI::EVENT_MISC, UI::MISC_PRESET_SAVE, c - 33, 0);
+            continue;
+          }
 
         default: break;
       }
@@ -673,6 +685,15 @@ void SerialHandler() {
       // XXX: take care to avoid overlap with longer commands...
       // if it overlaps, just make it a 2 or 4-char cmd instead
       switch (c) {
+        case 'V': // Version
+#if defined(ARDUINO_TEENSY41)
+          Serial.println(OC::Strings::NAMES_VENDOR[OC::GetIDIndex()]);
+#else
+          Serial.println(OC::Strings::NAME);
+#endif
+          Serial.println(OC::Strings::RELEASE_NAME);
+          Serial.printf("%s %s\n", OC::Strings::VERSION, OC::Strings::BUILD_TAG);
+          break;
         case 'z':
           Serial.println("-=[ PEW PEW NERDS! ]=-");
           Serial.println("Secret Menu Options:");

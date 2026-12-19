@@ -242,7 +242,7 @@ public:
   void Paste(HEM_SIDE side) {
     const int c = cursor[side];
     const int copy_slot = copy_src % Slots;
-    if (copy_src >= 0 && copy_src < Slots * 2 && copy_src != (c + Slots * side)) {
+    if (copy_src >= 0 && copy_src < int(Slots * 2) && copy_src != int(c + Slots * side)) {
       const bool s = IsStereo(c);
       if (s == IsStereo(copy_slot)) {
         array<uint64_t, APPLET_CONFIG_SIZE> data = {0};
@@ -251,8 +251,8 @@ public:
           get_selected_stereo_applet(copy_slot).OnDataRequest(data);
           get_selected_stereo_applet(c).OnDataReceive(data);
         } else {
-          ChangeMonoApplet(side, c, selected_mono_applets[copy_src >= Slots][copy_slot]);
-          get_selected_mono_applet(HEM_SIDE(copy_src >= Slots), copy_slot).OnDataRequest(data);
+          ChangeMonoApplet(side, c, selected_mono_applets[copy_src >= (int)Slots][copy_slot]);
+          get_selected_mono_applet(HEM_SIDE(copy_src >= (int)Slots), copy_slot).OnDataRequest(data);
           get_selected_mono_applet(side, c).OnDataReceive(data);
         }
         HS::PokePopup(HS::MESSAGE_POPUP, "Applet Copied!");
@@ -457,9 +457,9 @@ public:
         // stereo applets
         PhzConfig::getValue(preset_key | key(STEREO_APPLETS, slot), data);
         int ix = get_stereo_applet_ix_by_id(slot, data, 0);
-        Serial.printf("\n%lu: Loading applet id=", slot);
-        Serial.print(data, HEX);
-        Serial.printf(" ix=%d", ix);
+        // Serial.printf("\n%lu: Loading applet id=", slot);
+        // Serial.print(data, HEX);
+        // Serial.printf(" ix=%d", ix);
         ChangeStereoApplet(LEFT_HEMISPHERE, slot, ix);
 
         if (data) {
@@ -479,9 +479,9 @@ public:
           data = 0; // Default to input/passthrough if nothing is found.
           PhzConfig::getValue(preset_key | key(MONO_APPLETS, slot_key), data);
           int ix = get_mono_applet_ix_by_id(ch, slot, data, 0);
-          Serial.printf("\n%lu, %d: Loading applet id=", slot, ch);
-          Serial.print(data, HEX);
-          Serial.printf(" ix=%d", ix);
+          // Serial.printf("\n%lu, %d: Loading applet id=", slot, ch);
+          // Serial.print(data, HEX);
+          // Serial.printf(" ix=%d", ix);
           ChangeMonoApplet(ch, slot, ix);
 
           if (data) {
@@ -509,8 +509,8 @@ public:
     for (size_t slot = 0; slot < Slots; ++slot) {
       auto& stereo_applet = get_selected_stereo_applet(slot);
       applet_id = stereo_applet.applet_id();
-      Serial.printf("\n%lu: Saving applet id=", slot);
-      Serial.print(applet_id, HEX);
+      // Serial.printf("\n%lu: Saving applet id=", slot);
+      // Serial.print(applet_id, HEX);
       PhzConfig::setValue(preset_key | key(STEREO_APPLETS, slot), applet_id);
 
       SaveAppletData(
@@ -523,8 +523,8 @@ public:
         uint8_t slot_key = slot + ch * Slots;
         auto& mono_applet = get_selected_mono_applet(ch, slot);
         applet_id = mono_applet.applet_id();
-        Serial.printf("\n%lu, %d: Saving applet id=", slot, ch);
-        Serial.print(applet_id, HEX);
+        // Serial.printf("\n%lu, %d: Saving applet id=", slot, ch);
+        // Serial.print(applet_id, HEX);
         PhzConfig::setValue(preset_key | key(MONO_APPLETS, slot_key), applet_id);
 
         SaveAppletData(
@@ -540,10 +540,10 @@ public:
     array<uint64_t, APPLET_CONFIG_SIZE> data;
     for (uint_fast8_t i = 0; i < APPLET_CONFIG_SIZE; ++i) {
       if (PhzConfig::getValue(key + i, data[i])) {
-        Serial.printf(" | data[%u]=", i);
-        Serial.print(data[i], HEX);
+        // Serial.printf(" | data[%u]=", i);
+        // Serial.print(data[i], HEX);
       } else {
-        Serial.printf(" | no data[%u]", i);
+        // Serial.printf(" | no data[%u]", i);
         data[i] = 0;
       }
     }
@@ -559,8 +559,8 @@ public:
       // We default to 0, so may as well skip them to save space
       if (data[i]) PhzConfig::setValue(key + i, data[i]);
       else PhzConfig::deleteKey(key + i); // clears old unused data
-      Serial.printf(" | data[%u]=", i);
-      Serial.print(data[i], HEX);
+      // Serial.printf(" | data[%u]=", i);
+      // Serial.print(data[i], HEX);
     }
   }
 
@@ -696,7 +696,7 @@ private:
     if (IsStereo(slot)) {
       const char* name = get_listed_stereo_applet(slot);
       const int l = static_cast<int>(strlen(name));
-      const bool copied = copy_src >= 0 && slot == copy_src % Slots;
+      const bool copied = copy_src >= 0 && slot == int(copy_src % Slots);
       if (state[0] != EDIT_APPLET && state[1] != EDIT_APPLET) {
         gfxPrint(64 - l * 3, y, name);
         if (copied) { gfxFrame(32, y-1, 64, 10, true); }
@@ -713,7 +713,7 @@ private:
         if (state[side] != EDIT_APPLET) {
           const char* name = get_listed_mono_applet(side, slot);
           const int l = static_cast<int>(strlen(name));
-          const bool copied = (slot + Slots * side) == copy_src;
+          const bool copied = int(slot + Slots * side) == copy_src;
           gfxPrint(8 + side * (110 - l * 6), y, name);
           // dotted frame for applet Copy
           if (copied) { gfxFrame(64 * side, y-1, 64, 10, true); }
