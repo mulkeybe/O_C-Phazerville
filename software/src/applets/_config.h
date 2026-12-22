@@ -1,6 +1,9 @@
 #pragma once
 
 #include "../HemisphereApplet.h"
+#include "tiny_dsp.h"
+
+static int cmpfunc(const void * a, const void * b) { return ( *(int16_t*)a - *(int16_t*)b ); }
 
 using namespace HS;
 
@@ -11,6 +14,8 @@ using namespace HS;
 
 #define applet_icon applet_icon() const final { return applet_icon_(); } \
   static constexpr const uint8_t* applet_icon_
+
+#define void __attribute__((section(".flashmem"), externally_visible)) void
 
 #include "ADSREG.h"
 #include "ADEG.h"
@@ -23,6 +28,7 @@ using namespace HS;
 #include "Burst.h"
 #include "Button.h"
 #include "BitBeat.h"
+#include "BeatCount.h"
 #include "Cumulus.h"
 #include "CVRecV2.h"
 #include "Calculate.h"
@@ -37,31 +43,25 @@ using namespace HS;
 #include "Combin8.h"
 #include "FrogSeq.h"
 #include "Compare.h"
-// #include "CVSeq.h"
+#include "CVSeq.h"
 #include "DivSeq.h"
 #include "DivSeq10.h"
 #include "DrumMap.h"
 #include "DualQuant.h"
 #include "SeQuant.h"
-#ifdef PEWPEWPEW
 #include "OffsetQuant.h"
-#endif
 #include "TwoRings.h"
 #include "DuoTET.h"
 #include "EbbAndLfo.h"
 #ifdef ENABLE_APP_ENIGMA
 #include "EnigmaJr.h"
 #endif
-#ifdef PEWPEWPEW
 #include "EnsOscKey.h"
-#endif
 #include "EnvFollow.h"
 #include "EnvSeq.h"
 #include "EuclidO.h"
 #include "EuclidX.h"
-#ifdef PEWPEWPEW
 #include "GameOfLife.h"
-#endif
 #include "GateDelay.h"
 #include "GatedVCA.h"
 #ifdef USB_GAMEPAD
@@ -72,12 +72,8 @@ using namespace HS;
 #include "LowerRenz.h"
 #include "Metronome.h"
 #include "MiniArp.h"
-#ifdef __IMXRT1062__
-#include "MidiLoop.h"
-#endif
-#ifdef PEWPEWPEW
+#include "MidiCapture.h"
 #include "MultiScale.h"
-#endif
 #include "Palimpsest.h"
 #include "Panner.h"
 #include "Pigeons.h"
@@ -89,6 +85,7 @@ using namespace HS;
 #include "Relabi.h"
 #include "ResetClock.h"
 #include "RndWalk.h"
+#include "Pebbles.h"
 #include "RunglBook.h"
 #include "ScaleDuet.h"
 #include "Schmitt.h"
@@ -96,7 +93,7 @@ using namespace HS;
 #include "SequenceX.h"
 #include "Seq32.h"
 #include "SeqPlay7.h"
-// #include "ShiftArp.h"
+#include "ShiftArp.h"
 #include "ShiftGate.h"
 #ifdef PEWPEWPEW
 #include "ShiftReg.h"
@@ -110,6 +107,7 @@ using namespace HS;
 #include "Switch.h"
 #include "SwitchSeq.h"
 #include "TB3PO.h"
+#include "TB3PODrums.h"
 #include "TLNeuron.h"
 #include "Trending.h"
 #include "TrigSeq.h"
@@ -131,15 +129,17 @@ using namespace HS;
 
 #undef applet_name
 #undef applet_icon
+#undef void
 
 #include "../AppletRegistry.h"
 
-constexpr Registry reg = Registry<HemisphereApplet, HS::APPLET_SLOTS  // unused ID's: 2, 87, 98 (update this list if you use one)
+constexpr Registry reg = Registry<HemisphereApplet, HS::APPLET_SLOTS  // unused ID's: 87 (update this list if you use one)
     , DeclareApplet<ADSREG, 8, CAT_MODULATOR>
     , DeclareApplet<ADEG, 34, CAT_MODULATOR>
     , DeclareApplet<MiniASR, 47, CAT_MODULATOR | CAT_QUANTIZER>
     , DeclareApplet<AttenuateOffset, 56, CAT_UTILITY>
     , DeclareApplet<Binary, 41, CAT_LOGIC | CAT_MODULATOR>
+    , DeclareApplet<BeatCount, 2, CAT_CLOCKING | CAT_UTILITY>
     , DeclareApplet<BitBeat, 79, CAT_MODULATOR>
     , DeclareApplet<BootsNCat, 55, CAT_OTHER>
     , DeclareApplet<Brancher, 4, CAT_UTILITY | CAT_CLOCKING>
@@ -157,19 +157,19 @@ constexpr Registry reg = Registry<HemisphereApplet, HS::APPLET_SLOTS  // unused 
     , DeclareApplet<Compare, 30, CAT_UTILITY>
     , DeclareApplet<Cumulus, 5, CAT_LOGIC>
     , DeclareApplet<CVRecV2, 24, CAT_SEQUENCER>
-    // , DeclareApplet<CVSeq, 92, CAT_SEQUENCER>
+    , DeclareApplet<CVSeq, 92, CAT_SEQUENCER>
     , DeclareApplet<DivSeq, 68, CAT_SEQUENCER | CAT_CLOCKING>
     , DeclareApplet<DivSeq10, 80, CAT_SEQUENCER | CAT_CLOCKING>
     , DeclareApplet<DrLoFi, 16, CAT_OTHER>
     , DeclareApplet<DrumMap, 57, CAT_SEQUENCER>
     , DeclareApplet<DualQuant, 9, CAT_QUANTIZER>
-    // , DeclareApplet<OffsetQuant, 90, CAT_QUANTIZER>
+    , DeclareApplet<OffsetQuant, 90, CAT_QUANTIZER>
     , DeclareApplet<DuoTET, 63, CAT_QUANTIZER>
     , DeclareApplet<EbbAndLfo, 7, CAT_MODULATOR>
 #ifdef ENABLE_APP_ENIGMA
     , DeclareApplet<EnigmaJr, 45, CAT_SEQUENCER>
 #endif
-    // , DeclareApplet<EnsOscKey, 35, CAT_QUANTIZER>
+    , DeclareApplet<EnsOscKey, 35, CAT_QUANTIZER>
     , DeclareApplet<EnvFollow, 42, CAT_UTILITY | CAT_MODULATOR>
     , DeclareApplet<EnvSeq, 91, CAT_SEQUENCER>
     , DeclareApplet<EuclidO, 83, CAT_SEQUENCER>
@@ -178,7 +178,7 @@ constexpr Registry reg = Registry<HemisphereApplet, HS::APPLET_SLOTS  // unused 
 #ifdef USB_GAMEPAD
     , DeclareApplet<JoyStyx, 66, CAT_MODULATOR>
 #endif
-    // , DeclareApplet<GameOfLife, 22, CAT_MODULATOR>
+    , DeclareApplet<GameOfLife, 22, CAT_MODULATOR>
     , DeclareApplet<GateDelay, 29, CAT_CLOCKING>
     , DeclareApplet<GatedVCA, 17, CAT_UTILITY | CAT_LOGIC>
     , DeclareApplet<Logic, 10, CAT_LOGIC | CAT_CLOCKING>
@@ -186,11 +186,11 @@ constexpr Registry reg = Registry<HemisphereApplet, HS::APPLET_SLOTS  // unused 
     , DeclareApplet<MarkoV, 93, CAT_SEQUENCER>
     , DeclareApplet<MarkovPerc, 94, CAT_OTHER>
     , DeclareApplet<Metronome, 50, CAT_CLOCKING>
-    , DeclareApplet<MidiLoop, 81, CAT_MIDI>
-    //, DeclareApplet<MiniArp, 97, CAT_SEQUENCER | CAT_QUANTIZER>
+    , DeclareApplet<MidiCapture, 81, CAT_MIDI>
+    , DeclareApplet<MiniArp, 97, CAT_SEQUENCER | CAT_QUANTIZER>
     , DeclareApplet<hMIDIIn, 150, CAT_MIDI>
     , DeclareApplet<hMIDIOut, 27, CAT_MIDI>
-    // , DeclareApplet<MultiScale, 73, CAT_QUANTIZER>
+    , DeclareApplet<MultiScale, 73, CAT_QUANTIZER>
     , DeclareApplet<Palimpsest, 20, CAT_SEQUENCER>
     , DeclareApplet<Panner, 100, CAT_UTILITY>
     , DeclareApplet<Pigeons, 71, CAT_SEQUENCER>
@@ -202,6 +202,7 @@ constexpr Registry reg = Registry<HemisphereApplet, HS::APPLET_SLOTS  // unused 
     , DeclareApplet<Relabi, 89, CAT_MODULATOR>
     , DeclareApplet<ResetClock, 70, CAT_UTILITY | CAT_CLOCKING>
     , DeclareApplet<RndWalk, 69, CAT_MODULATOR>
+    , DeclareApplet<Pebbles, 101, CAT_MODULATOR | CAT_SEQUENCER>
     , DeclareApplet<RunglBook, 44, CAT_MODULATOR>
     , DeclareApplet<ScaleDuet, 26, CAT_QUANTIZER>
     , DeclareApplet<Schmitt, 40, CAT_LOGIC>
@@ -210,7 +211,7 @@ constexpr Registry reg = Registry<HemisphereApplet, HS::APPLET_SLOTS  // unused 
     , DeclareApplet<SeqPlay7, 76, CAT_SEQUENCER>
     , DeclareApplet<SeQuant, 86, CAT_QUANTIZER>
     , DeclareApplet<SequenceX, 14, CAT_SEQUENCER>
-    // , DeclareApplet<ShiftArp, 96, CAT_SEQUENCER>
+    , DeclareApplet<ShiftArp, 96, CAT_SEQUENCER>
     , DeclareApplet<ShiftGate, 48, CAT_LOGIC | CAT_MODULATOR | CAT_CLOCKING>
     // , DeclareApplet<ShiftReg, 77, CAT_LOGIC | CAT_MODULATOR | CAT_CLOCKING>
     , DeclareApplet<Shredder, 58, CAT_MODULATOR>
@@ -220,14 +221,15 @@ constexpr Registry reg = Registry<HemisphereApplet, HS::APPLET_SLOTS  // unused 
     , DeclareApplet<Stairs, 61, CAT_MODULATOR>
     , DeclareApplet<Strum, 74, CAT_QUANTIZER>
     , DeclareApplet<Switch, 3, CAT_UTILITY>
-    //, DeclareApplet<SwitchSeq, 38, CAT_UTILITY>
+    , DeclareApplet<SwitchSeq, 38, CAT_UTILITY>
     , DeclareApplet<TB_3PO, 60, CAT_SEQUENCER>
+    , DeclareApplet<TB3PODrums, 98, CAT_SEQUENCER>
     , DeclareApplet<TLNeuron, 13, CAT_LOGIC>
     , DeclareApplet<Trending, 37, CAT_LOGIC>
     , DeclareApplet<TrigSeq, 11, CAT_SEQUENCER | CAT_CLOCKING>
     , DeclareApplet<TrigSeq16, 25, CAT_SEQUENCER | CAT_CLOCKING>
-    // , DeclareApplet<TruthCat3, 85, CAT_LOGIC | CAT_SEQUENCER | CAT_CLOCKING>
-    // , DeclareApplet<TruthCat4, 84, CAT_LOGIC | CAT_SEQUENCER | CAT_CLOCKING>
+    , DeclareApplet<TruthCat3, 85, CAT_LOGIC | CAT_SEQUENCER | CAT_CLOCKING>
+    , DeclareApplet<TruthCat4, 84, CAT_LOGIC | CAT_SEQUENCER | CAT_CLOCKING>
     , DeclareApplet<Tuner, 39, CAT_OTHER>
     , DeclareApplet<TwoRings, 18, CAT_SEQUENCER>
     , DeclareApplet<VectorEG, 52, CAT_MODULATOR>

@@ -64,6 +64,7 @@ class TB_3PO: public HemisphereApplet {
     num_steps = 16;
 
     gate_off_tick = 0;
+    slide_timeout_tick = 0;
     cycle_time = 0;
 
     curr_gate_cv = 0;
@@ -80,10 +81,23 @@ class TB_3PO: public HemisphereApplet {
     if (lock_seed < 1) reseed();
     step = 0;
     reset_flag = 1;
+    curr_gate_cv = 0;
+    gate_off_tick = 0;
+    slide_timeout_tick = 0;
   }
 
   void Controller() {
     const uint32_t this_tick = HS::get_tick();
+
+    // Transport Stop Detection: drop gate immediately when clock stops
+    bool is_clock_running = HS::clock_m.IsRunning();
+    if (was_clock_running && !is_clock_running) {
+      curr_gate_cv = 0;
+      gate_off_tick = 0;
+      slide_timeout_tick = 0;
+      Out(1, 0);
+    }
+    was_clock_running = is_clock_running;
 
     if (Clock(1)) {
       Reset();
@@ -118,13 +132,14 @@ class TB_3PO: public HemisphereApplet {
 
         // Start glide from whereever we are
         slide_start_cv = curr_pitch_cv;
-
+        slide_resid = 0;
         slide_end_cv = get_pitch_for_step(step);
       } else if (!hold_pitch || step_is_gated(step)) {
         // No glide but new pitch
         curr_pitch_cv = get_pitch_for_step(step);
         slide_start_cv = curr_pitch_cv;
         slide_end_cv = curr_pitch_cv;
+        slide_resid = 0;
       }
 
       if (step_is_gated(step) || step_is_slid(step_pv)) {
@@ -133,36 +148,55 @@ class TB_3PO: public HemisphereApplet {
 
         uint32_t gate_time = (cycle_time / 2); // multiplier of 2
         gate_off_tick = this_tick + gate_time;
+        slide_timeout_tick = this_tick + cycle_time + (cycle_time / 2);
       }
 
       curr_step_semitone = get_semitone_for_step(step);
       reset_flag = 0;
     }
 
-    if (curr_gate_cv > 0 && gate_off_tick > 0 && this_tick >= gate_off_tick) {
-      gate_off_tick = 0;
+    if (curr_gate_cv > 0) {
+      if (gate_off_tick > 0 && this_tick >= gate_off_tick) {
+        gate_off_tick = 0;
 
-      if (!step_is_slid(step)) {
+        if (!step_is_slid(step)) {
+          curr_gate_cv = 0;
+        }
+      }
+
+      // If a slide step held gate high, but clock stopped (no clock for > 1.5 cycles),
+      // kill gate so it never hangs indefinitely
+      if (step_is_slid(step) && slide_timeout_tick > 0 && this_tick >= slide_timeout_tick) {
         curr_gate_cv = 0;
+        slide_timeout_tick = 0;
       }
     }
 
     if (curr_pitch_cv != slide_end_cv) {
-      int k = 0x0003; // expo constant:  0 = infinite time to settle, 0xFFFF ~= 1, fastest rate
-      // Choose this to give 303-like pitch slide timings given the O&C's update rate
-      // k = 0x3 sounds good here with >>=18    
+      // Exponential, fixed-time glide in both directions (303-style: ~60ms to settle).
+      // Each core tick closes SLIDE_K/65536 of the remaining distance. Position is kept
+      // with 8 fractional bits so small steps (and upward slides) are not truncated away.
+      // SLIDE_K = 65536 * (1 - exp(-1 / (15ms * 16666Hz))) ~= 262
+      static constexpr int64_t SLIDE_K = 262;
+      static constexpr int32_t SLIDE_SNAP = 8; // snap when within ~1/16 semitone (128 units/semitone)
 
-      int x = slide_end_cv;
-      x -= curr_pitch_cv;
-      x >>= 18;
-      x *= k;
-      curr_pitch_cv += x;
+      const int64_t pos_fp = ((int64_t(curr_pitch_cv) << 8) + slide_resid);
+      const int64_t err_fp = (int64_t(slide_end_cv) << 8) - pos_fp;
 
-      // TODO: Check constrain, set a bit if constrain was needed
-      if (slide_start_cv < slide_end_cv) {
-        CONSTRAIN(curr_pitch_cv, slide_start_cv, slide_end_cv);
+      if (err_fp > -(SLIDE_SNAP << 8) && err_fp < (SLIDE_SNAP << 8)) {
+        curr_pitch_cv = slide_end_cv;
+        slide_resid = 0;
       } else {
-        CONSTRAIN(curr_pitch_cv, slide_end_cv, slide_start_cv);
+        const int64_t new_fp = pos_fp + ((err_fp * SLIDE_K) >> 16);
+        curr_pitch_cv = int32_t(new_fp >> 8);
+        slide_resid = int32_t(new_fp & 0xFF);
+
+        // Never overshoot the slide's span
+        if (slide_start_cv < slide_end_cv) {
+          CONSTRAIN(curr_pitch_cv, slide_start_cv, slide_end_cv);
+        } else {
+          CONSTRAIN(curr_pitch_cv, slide_end_cv, slide_start_cv);
+        }
       }
     }
 
@@ -347,6 +381,7 @@ private:
   bool reset_flag = 0; // prevent stepping forward after a reset
 
   int32_t transpose_amt; // in semitones or scale degrees
+  bool was_clock_running = false;
 
   // Generated sequence data
   uint32_t gates = 0; // Bitfield of gates;  ((gates >> step) & 1) means gate
@@ -362,6 +397,7 @@ private:
 
   // For gate timing as ~32nd notes at tempo, detect clock rate like a clock multiplier
   uint32_t gate_off_tick; // Scheduled cycle at which the gate should be turned off (when applicable)
+  uint32_t slide_timeout_tick = 0;
   uint32_t cycle_time; // Cycle time between the last two clock inputs
 
   // CV output values
@@ -371,6 +407,7 @@ private:
   // Pitch slide cv tracking
   int32_t slide_start_cv = 0;
   int32_t slide_end_cv = 0;
+  int32_t slide_resid = 0; // fractional bits (1/256 units) of the sliding pitch
 
   // Display
   int curr_step_semitone = 0; // The pitch converted to nearest semitone, for showing as an index onto the keyboard

@@ -45,185 +45,9 @@ enum HEMISPHERE_SETTINGS {
     HEMISPHERE_SETTINGS_COUNT
 };
 
-#ifdef __IMXRT1062__
 // TODO: consider separate, smaller files - this could get slow
 static constexpr int HEM_NR_OF_PRESETS = 50;
 static const char* const PRESET_FILENAME = "HEM_PRESETS.DAT";
-#elif defined(MOAR_PRESETS)
-static constexpr int HEM_NR_OF_PRESETS = 16;
-#elif defined(CUSTOM_BUILD) && !defined(PEWPEWPEW)
-static constexpr int HEM_NR_OF_PRESETS = 4;
-#else
-static constexpr int HEM_NR_OF_PRESETS = 8;
-#endif
-
-/* Hemisphere Preset
- * - conveniently store/recall multiple configurations
- */
-#ifdef __IMXRT1062__
-#else
-class HemispherePreset : public SystemExclusiveHandler,
-    public settings::SettingsBase<HemispherePreset, HEMISPHERE_SETTINGS_COUNT> {
-public:
-    int GetAppletId(int h) {
-        return (h == LEFT_HEMISPHERE) ? values_[HEMISPHERE_SELECTED_LEFT_ID]
-                                      : values_[HEMISPHERE_SELECTED_RIGHT_ID];
-    }
-    HemisphereApplet* GetApplet(int h) {
-      int idx = HS::get_applet_index_by_id( GetAppletId(h) );
-      return HS::get_applet(idx, h);
-    }
-    void SetAppletId(int h, int id) {
-        apply_value(h, id);
-    }
-    bool is_valid() {
-        return values_[HEMISPHERE_SELECTED_LEFT_ID] != 0;
-    }
-
-    uint64_t GetClockData() {
-        return ( (uint64_t(values_[HEMISPHERE_CLOCK_DATA4]) << 48) |
-                 (uint64_t(values_[HEMISPHERE_CLOCK_DATA3]) << 32) |
-                 (uint64_t(values_[HEMISPHERE_CLOCK_DATA2]) << 16) |
-                  uint64_t(values_[HEMISPHERE_CLOCK_DATA1]) );
-    }
-    void SetClockData(const uint64_t data) {
-        apply_value(HEMISPHERE_CLOCK_DATA1, data & 0xffff);
-        apply_value(HEMISPHERE_CLOCK_DATA2, (data >> 16) & 0xffff);
-        apply_value(HEMISPHERE_CLOCK_DATA3, (data >> 32) & 0xffff);
-        apply_value(HEMISPHERE_CLOCK_DATA4, (data >> 48) & 0xffff);
-    }
-
-    // returns true if changed
-    bool StoreInputMap() {
-      // TODO: this is likely broken in v2.0
-      uint16_t cvmap = 0;
-      uint16_t trigmap = 0;
-      for (size_t i = 0; i < 4; ++i) {
-        trigmap |= (uint16_t(HS::trigmap[i].source + 1) & 0x0F) << (i*4);
-        cvmap |= (uint16_t(HS::cvmap[i].source + 1) & 0x0F) << (i*4);
-      }
-
-      bool changed = (uint16_t(values_[HEMISPHERE_TRIGMAP]) != trigmap)
-                   || (uint16_t(values_[HEMISPHERE_CVMAP]) != cvmap);
-      apply_value(HEMISPHERE_TRIGMAP, trigmap);
-      apply_value(HEMISPHERE_CVMAP, cvmap);
-
-      return changed;
-    }
-    void LoadInputMap() {
-      // TODO: this is likely broken in v2.0
-      for (size_t i = 0; i < 4; ++i) {
-        int val = (uint16_t(values_[HEMISPHERE_TRIGMAP]) >> (i*4)) & 0x0F;
-        if (val != 0)
-          HS::trigmap[i].source = val - 1;
-
-        val = (uint16_t(values_[HEMISPHERE_CVMAP]) >> (i*4)) & 0x0F;
-        if (val != 0)
-          HS::cvmap[i].source = val - 1;
-      }
-    }
-
-    uint64_t GetGlobals() {
-      return ( uint64_t(values_[HEMISPHERE_GLOBALS]) & 0xffff );
-    }
-    void SetGlobals(const uint64_t &data) {
-        apply_value(HEMISPHERE_GLOBALS, data & 0xffff);
-    }
-
-    // Manually get data for one side
-    uint64_t GetData(const HEM_SIDE h) {
-        return (uint64_t(values_[5 + h*4]) << 48) |
-               (uint64_t(values_[4 + h*4]) << 32) |
-               (uint64_t(values_[3 + h*4]) << 16) |
-               (uint64_t(values_[2 + h*4]));
-    }
-
-    /* Manually store state data for one side */
-    void SetData(const HEM_SIDE h, uint64_t &data) {
-        apply_value(2 + h*4, data & 0xffff);
-        apply_value(3 + h*4, (data >> 16) & 0xffff);
-        apply_value(4 + h*4, (data >> 32) & 0xffff);
-        apply_value(5 + h*4, (data >> 48) & 0xffff);
-    }
-
-    // TODO: I haven't updated the SysEx data structure here because I don't use it.
-    // Clock data would probably be useful if it's not too big. -NJM
-    void OnSendSysEx() {
-        // Describe the data structure for the audience
-        uint8_t V[18];
-        V[0] = (uint8_t)values_[HEMISPHERE_SELECTED_LEFT_ID];
-        V[1] = (uint8_t)values_[HEMISPHERE_SELECTED_RIGHT_ID];
-        V[2] = (uint8_t)(values_[HEMISPHERE_LEFT_DATA_B1] & 0xff);
-        V[3] = (uint8_t)((values_[HEMISPHERE_LEFT_DATA_B1] >> 8) & 0xff);
-        V[4] = (uint8_t)(values_[HEMISPHERE_RIGHT_DATA_B1] & 0xff);
-        V[5] = (uint8_t)((values_[HEMISPHERE_RIGHT_DATA_B1] >> 8) & 0xff);
-        V[6] = (uint8_t)(values_[HEMISPHERE_LEFT_DATA_B2] & 0xff);
-        V[7] = (uint8_t)((values_[HEMISPHERE_LEFT_DATA_B2] >> 8) & 0xff);
-        V[8] = (uint8_t)(values_[HEMISPHERE_RIGHT_DATA_B2] & 0xff);
-        V[9] = (uint8_t)((values_[HEMISPHERE_RIGHT_DATA_B2] >> 8) & 0xff);
-        V[10] = (uint8_t)(values_[HEMISPHERE_LEFT_DATA_B3] & 0xff);
-        V[11] = (uint8_t)((values_[HEMISPHERE_LEFT_DATA_B3] >> 8) & 0xff);
-        V[12] = (uint8_t)(values_[HEMISPHERE_RIGHT_DATA_B3] & 0xff);
-        V[13] = (uint8_t)((values_[HEMISPHERE_RIGHT_DATA_B3] >> 8) & 0xff);
-        V[14] = (uint8_t)(values_[HEMISPHERE_LEFT_DATA_B4] & 0xff);
-        V[15] = (uint8_t)((values_[HEMISPHERE_LEFT_DATA_B4] >> 8) & 0xff);
-        V[16] = (uint8_t)(values_[HEMISPHERE_RIGHT_DATA_B4] & 0xff);
-        V[17] = (uint8_t)((values_[HEMISPHERE_RIGHT_DATA_B4] >> 8) & 0xff);
-
-        // Pack it up, ship it out
-        UnpackedData unpacked;
-        unpacked.set_data(18, V);
-        PackedData packed = unpacked.pack();
-        SendSysEx(packed, 'H');
-    }
-
-    void OnReceiveSysEx() {
-        uint8_t V[18];
-        if (ExtractSysExData(V, 'H')) {
-            values_[HEMISPHERE_SELECTED_LEFT_ID] = V[0];
-            values_[HEMISPHERE_SELECTED_RIGHT_ID] = V[1];
-            values_[HEMISPHERE_LEFT_DATA_B1] = ((uint16_t)V[3] << 8) + V[2];
-            values_[HEMISPHERE_RIGHT_DATA_B1] = ((uint16_t)V[5] << 8) + V[4];
-            values_[HEMISPHERE_LEFT_DATA_B2] = ((uint16_t)V[7] << 8) + V[6];
-            values_[HEMISPHERE_RIGHT_DATA_B2] = ((uint16_t)V[9] << 8) + V[8];
-            values_[HEMISPHERE_LEFT_DATA_B3] = ((uint16_t)V[11] << 8) + V[10];
-            values_[HEMISPHERE_RIGHT_DATA_B3] = ((uint16_t)V[13] << 8) + V[12];
-            values_[HEMISPHERE_LEFT_DATA_B4] = ((uint16_t)V[15] << 8) + V[14];
-            values_[HEMISPHERE_RIGHT_DATA_B4] = ((uint16_t)V[17] << 8) + V[16];
-        }
-    }
-
-  // TOTAL EEPROM SIZE: 8 presets * 32 bytes
-  SETTINGS_ARRAY_DECLARE() {{
-    {0, 0, 255, "Applet ID L", NULL, settings::STORAGE_TYPE_U8},
-    {0, 0, 255, "Applet ID R", NULL, settings::STORAGE_TYPE_U8},
-    {0, 0, 65535, "Data L block 1", NULL, settings::STORAGE_TYPE_U16},
-    {0, 0, 65535, "Data R block 1", NULL, settings::STORAGE_TYPE_U16},
-    {0, 0, 65535, "Data L block 2", NULL, settings::STORAGE_TYPE_U16},
-    {0, 0, 65535, "Data R block 2", NULL, settings::STORAGE_TYPE_U16},
-    {0, 0, 65535, "Data L block 3", NULL, settings::STORAGE_TYPE_U16},
-    {0, 0, 65535, "Data R block 3", NULL, settings::STORAGE_TYPE_U16},
-    {0, 0, 65535, "Data L block 4", NULL, settings::STORAGE_TYPE_U16},
-    {0, 0, 65535, "Data R block 4", NULL, settings::STORAGE_TYPE_U16},
-    {0, 0, 65535, "Clock data 1", NULL, settings::STORAGE_TYPE_U16},
-    {0, 0, 65535, "Clock data 2", NULL, settings::STORAGE_TYPE_U16},
-    {0, 0, 65535, "Clock data 3", NULL, settings::STORAGE_TYPE_U16},
-    {0, 0, 65535, "Clock data 4", NULL, settings::STORAGE_TYPE_U16},
-    {0, 0, 65535, "Trig Input Map", NULL, settings::STORAGE_TYPE_U16},
-    {0, 0, 65535, "CV Input Map", NULL, settings::STORAGE_TYPE_U16},
-    {0, 0, 65535, "Misc Globals", NULL, settings::STORAGE_TYPE_U16}
-  }};
-};
-SETTINGS_ARRAY_DEFINE(HemispherePreset);
-
-// 1 extra preset for global data... it's a dirty hack for T32.
-HemispherePreset hem_presets[HEM_NR_OF_PRESETS + 1];
-HemispherePreset *hem_active_preset = 0;
-#endif
-
-////////////////////////////////////////////////////////////////////////////////
-//// Hemisphere Manager
-////////////////////////////////////////////////////////////////////////////////
 
 using namespace HS;
 
@@ -232,13 +56,7 @@ void ReceiveManagerSysEx();
 OC_APP_CLASS(AppHemisphere, TWOCCS("HS"), "Hemisphere", "Applets"),
   public HSApplication {
 public:
-  OC_APP_INTERFACE_DECLARE(AppHemisphere,
-#ifdef __IMXRT1062__
-  0 // no EEPROM needed on T4
-#else
-  HemispherePreset::storageSize() * HEM_NR_OF_PRESETS + 1
-#endif
-  );
+  OC_APP_INTERFACE_DECLARE(AppHemisphere, 0);
 
     void Start() {
         select_mode = -1; // Not selecting
@@ -252,7 +70,9 @@ public:
         config_page = 0;
         dummy_count = 0;
 
-        zoom_cursor = 0;
+        zoom_cursor = ZOOM_PICK_APPLET;
+        copy_src = -1;
+        view_state = APPLETS;
         click_tick = 0;
         first_click = -1;
 
@@ -264,72 +84,17 @@ public:
     }
 
     void Resume() {
-#ifdef __IMXRT1062__
         // This loads only from LFS, assuming Hemisphere is only used on T40 without SD cards...
         if (PhzConfig::load_config(PRESET_FILENAME))
           LoadGlobals();
 
         if (preset_id < 0)
           LoadFromPreset(0);
-#else
-        if (!hem_active_preset)
-            LoadFromPreset(0);
-#endif
     }
     void Suspend() {
-#ifdef __IMXRT1062__
         if (HS::auto_save_enabled)
             StoreToPreset(preset_id);
-#else
-        if (hem_active_preset) {
-            if (HS::auto_save_enabled || 0 == preset_id) StoreToPreset(preset_id, !HS::auto_save_enabled);
-            hem_active_preset->OnSendSysEx();
-        }
-#endif
     }
-
-#if defined(__MK20DX256__)
-    void StoreToPreset(HemispherePreset* preset, bool skip_eeprom = false) {
-        bool doSave = (preset != hem_active_preset);
-
-        hem_active_preset = preset;
-        for (int h = 0; h < 2; h++)
-        {
-            int index = my_applet[h];
-            if (hem_active_preset->GetAppletId(HEM_SIDE(h)) != appletIds[index])
-                doSave = 1;
-            hem_active_preset->SetAppletId(HEM_SIDE(h), appletIds[index]);
-
-            uint64_t data = HS::get_applet(index, h)->OnDataRequest();
-            if (data != applet_data[h]) doSave = 1;
-            applet_data[h] = data;
-            hem_active_preset->SetData(HEM_SIDE(h), data);
-        }
-        uint64_t data = ClockSetup_instance.OnDataRequest();
-        if (data != clock_data) doSave = 1;
-        clock_data = data;
-        hem_active_preset->SetClockData(data);
-
-        data = ClockSetup_instance.GetGlobals();
-        if (data != global_data) doSave = 1;
-        global_data = data;
-        hem_active_preset->SetGlobals(data);
-
-        if (hem_active_preset->StoreInputMap()) doSave = 1;
-
-        // initiate actual EEPROM save - ONLY if necessary!
-        if (doSave && !skip_eeprom) {
-          // initiate actual EEPROM save
-          OC::CORE::app_isr_enabled = false;
-          //OC::draw_save_message(32);
-          OC::save_app_data();
-          //OC::draw_save_message(64);
-          OC::CORE::app_isr_enabled = true;
-
-          PokePopup(HS::MESSAGE_POPUP, "PRESET SAVED!");
-        }
-    }
-#endif
 
     // lower 9 bits of PhzConfig KEY
     enum PresetDataKeys : uint16_t {
@@ -372,7 +137,6 @@ public:
 
     void StoreToPreset(int id, bool skip_eeprom = false) {
       if (id < 0 || id >= HEM_NR_OF_PRESETS) return;
-#ifdef __IMXRT1062__
         uint16_t preset_key = id << 9;
 
         // clock data
@@ -421,7 +185,7 @@ public:
             Pack(data, PackLocation{h*8,8}, appletIds[index]);
 
             // applet data
-            applet_data[h] = HS::get_applet(index, h)->OnDataRequest();
+            applet_data[h] = HS::get_applet(index, HEM_SIDE(h))->OnDataRequest();
             PhzConfig::setValue(preset_key | (APPLET_L_DATA_KEY + h), applet_data[h]);
         }
 
@@ -474,16 +238,12 @@ public:
 
         if (PhzConfig::save_config(PRESET_FILENAME))
           PokePopup(HS::MESSAGE_POPUP, "PRESET SAVED!");
-#else
-        StoreToPreset( (HemispherePreset*)(hem_presets + id), skip_eeprom );
-#endif
         preset_id = id;
     }
     void LoadFromPreset(int id) {
       if (id < 0 || id >= HEM_NR_OF_PRESETS) return;
 
         preset_id = id;
-#ifdef __IMXRT1062__
         // T4.x uses a LittleFS file via PhzConfig
         uint16_t preset_key = id << 9;
         uint64_t data;
@@ -499,7 +259,7 @@ public:
             // applet data
             PhzConfig::getValue(preset_key | (APPLET_L_DATA_KEY + h), applet_data[h]);
             SetApplet(HEM_SIDE(h), index);
-            HS::get_applet(index, h)->OnDataReceive(applet_data[h]);
+            HS::get_applet(index, HEM_SIDE(h))->OnDataReceive(applet_data[h]);
         }
 
         // clock data
@@ -556,27 +316,6 @@ public:
           HS::frame.output_atten[i] = has_output_atten ? Unpack(data, PackLocation{i*8, 8}) : 60;
         }
 
-#else
-        // T3.2 uses EEPROM interface
-        hem_active_preset = (HemispherePreset*)(hem_presets + id);
-        if (hem_active_preset->is_valid()) {
-            clock_data = hem_active_preset->GetClockData();
-            ClockSetup_instance.OnDataReceive(clock_data);
-
-            global_data = hem_active_preset->GetGlobals();
-            ClockSetup_instance.SetGlobals(global_data);
-
-            hem_active_preset->LoadInputMap();
-
-            for (int h = 0; h < 2; h++)
-            {
-                int index = HS::get_applet_index_by_id( hem_active_preset->GetAppletId(h) );
-                applet_data[h] = hem_active_preset->GetData(HEM_SIDE(h));
-                SetApplet(HEM_SIDE(h), index);
-                HS::get_applet(index, h)->OnDataReceive(applet_data[h]);
-            }
-        }
-#endif
         PokePopup(PRESET_POPUP, OC::Strings::capital_letters[id]);
     }
 
@@ -647,30 +386,6 @@ public:
       if (next_id != preset_id)
         QueuePresetLoad(next_id);
     }
-#ifdef __IMXRT1062__
-#else
-    // T32 hacks for extra settings
-    void StoreExtras() {
-      // store hidden applet mask in secret preset
-      hem_presets[HEM_NR_OF_PRESETS].SetData(HEM_SIDE(0), HS::hidden_applets[0]);
-      hem_presets[HEM_NR_OF_PRESETS].SetData(HEM_SIDE(1), HS::hidden_applets[1]);
-
-      hem_presets[HEM_NR_OF_PRESETS].SetGlobals(HS::frame.MIDIState.pc_channel);
-
-      uint64_t data = PackPackables(jump_trig_);
-      hem_presets[HEM_NR_OF_PRESETS].SetClockData(data);
-    }
-    void LoadExtras() {
-      HS::hidden_applets[0] = hem_presets[HEM_NR_OF_PRESETS].GetData(HEM_SIDE(0));
-      HS::hidden_applets[1] = hem_presets[HEM_NR_OF_PRESETS].GetData(HEM_SIDE(1));
-
-      HS::frame.MIDIState.pc_channel =
-        constrain((int)hem_presets[HEM_NR_OF_PRESETS].GetGlobals(), 0, 17);
-
-      uint64_t data = hem_presets[HEM_NR_OF_PRESETS].GetClockData();
-      UnpackPackables(data, jump_trig_);
-    }
-#endif
 
     // does not modify the preset, only the manager
     void SetApplet(HEM_SIDE hemisphere, int index) {
@@ -688,43 +403,7 @@ public:
         next_applet[h] = index;
     }
 
-    template <typename T1>
-    void ProcessMIDI(T1 &device) {
-        HS::IOFrame &f = HS::frame;
-        int load_slot = -1;
-
-        while (timeout < 60 && device.read()) {
-            const uint8_t message = device.getType();
-            const uint8_t data1 = device.getData1();
-            const uint8_t data2 = device.getData2();
-
-            if (message == usbMIDI.SystemExclusive) {
-                ReceiveManagerSysEx();
-                continue;
-            }
-
-            if (message == usbMIDI.ProgramChange
-            && (device.getChannel() == f.MIDIState.pc_channel || f.MIDIState.pc_channel == f.MIDIState.PC_OMNI)) {
-                load_slot = device.getData1();
-                //continue;
-            }
-
-            f.MIDIState.ProcessMIDIMsg({device.getChannel(), message, data1, data2});
-        }
-        if (load_slot >= 0 && load_slot < HEM_NR_OF_PRESETS) {
-            QueuePresetLoad(load_slot);
-        }
-    }
-
-    void mainloop() {
-        timeout = 0;
-        // top-level MIDI-to-CV handling - alters frame outputs
-        ProcessMIDI(usbMIDI);
-    }
-
     void Controller() {
-        // Clock duties are now called from BaseController, before frame Load
-
         // this might be triggered by the internal clock...
         if (jump_trig_.Clock() && !HS::clock_m.auto_reset) {
           JumpToNextPreset();
@@ -742,16 +421,20 @@ public:
             int index = my_applet[h];
 
             if (HS::clock_m.auto_reset)
-                HS::get_applet(index, h)->Reset();
+                HS::get_applet(index, HEM_SIDE(h))->Reset();
 
-            HS::get_applet(index, h)->Controller();
+            HS::get_applet(index, HEM_SIDE(h))->Controller();
         }
         HemisphereApplet::ProcessCursors();
     }
 
-    void DrawFullScreen() const {
-      int index = my_applet[zoom_slot];
-
+    FLASHMEM void DrawFullScreen() const {
+      // applet UI view, fullscreen and parked
+      HS::get_applet(my_applet[zoom_slot], HEM_SIDE(zoom_slot))->BaseView(true, true);
+      // a helpful arrow
+      gfxIcon(64 - 8*(zoom_slot & 1), 1, DOWN_ICON, true);
+    }
+    FLASHMEM void DrawAppletConfig() const {
       if (select_mode == zoom_slot) {
         showhide_cursor.Scroll(next_applet[zoom_slot] - showhide_cursor.cursor_pos());
         DrawAppletList(CursorBlink());
@@ -760,51 +443,64 @@ public:
         return;
       }
 
-      HS::get_applet(index, zoom_slot)->BaseView(true, zoom_cursor < 0);
+      // applet UI view, fullscreen, not parked
+      HS::get_applet(my_applet[zoom_slot], HEM_SIDE(zoom_slot))->BaseView(true, false);
 
-      // draw cursor for editing applet select and input maps
-      if (zoom_cursor < 0) {
-        gfxIcon(64 - 8*zoom_slot, 1, DOWN_ICON, true);
-      } else if (0 == zoom_cursor) {
-        if (select_mode != zoom_slot && CursorBlink())
-          gfxIcon(64 - 8*zoom_slot, 1, zoom_slot? RIGHT_ICON : LEFT_ICON, true);
-      } else if (isEditing) {
-        const int x = 64*((zoom_cursor-1)%2);
-        const int y = 13 + 10*((zoom_cursor-1)/2);
-        gfxInvert(x, y, 19, 9);
-        gfxFrame(x, y, 19, 9, true);
+      const char* const zoomactions[] = {"Reset","Copy","Paste"};
+      const bool rightside = (zoom_slot & 1);
+      // draw cursors for editing applet select and input maps
+      switch (zoom_cursor) {
+        case ZOOM_PICK_APPLET:
+          if (CursorBlink())
+            gfxIcon(64 - 8*rightside, 1, rightside? RIGHT_ICON : LEFT_ICON, true);
+          break;
+        case ZOOM_RESET:
+        case ZOOM_COPY:
+        case ZOOM_PASTE:
+          gfxPrint(71 - 45*rightside, 1, zoomactions[zoom_cursor]);
+          if (CursorBlink())
+            gfxIcon(64 - 8*rightside, 1, rightside? LEFT_ICON : RIGHT_ICON, true);
+          break;
+        default:
+          if (isEditing) {
+            const int x = 64*((zoom_cursor-ZOOM_TRIG1)%2);
+            const int y = 13 + 10*((zoom_cursor-ZOOM_TRIG1)/2);
+            gfxInvert(x, y, 19, 9);
+            gfxFrame(x, y, 19, 9, true);
 
-        if (zoom_cursor <= 2) {
-          // trigmap & clock multiplier
-          const int io_chan = zoom_slot * 2 + zoom_cursor - 1;
-          const int mult = HS::clock_m.GetMultiply(io_chan);
+            if (zoom_cursor <= ZOOM_TRIG2) {
+              // trigmap & clock multiplier
+              const int io_chan = zoom_slot * 2 + zoom_cursor - ZOOM_TRIG1;
+              const int mult = HS::clock_m.GetMultiply(io_chan);
 
-          graphics.clearRect(x, y - 9, 36, 8);
-          graphics.drawBitmap8(x, y - 9, 8, RIGHT_ICON);
-          graphics.drawBitmap8(x + 8, y - 9, 8, CLOCK_ICON);
-          graphics.setPrintPos(x + 16, y - 9);
-          graphics.print((mult >= 0) ? "x" : "/");
-          graphics.print((mult >= 0) ? mult : 1 - mult);
-        }
-        if (zoom_cursor >= 5) {
-          gfxIcon(x + 18, y + 1, DOWN_ICON, true);
+              graphics.clearRect(x, y - 9, 36, 8);
+              graphics.drawBitmap8(x, y - 9, 8, RIGHT_ICON);
+              graphics.drawBitmap8(x + 8, y - 9, 8, CLOCK_ICON);
+              graphics.setPrintPos(x + 16, y - 9);
+              graphics.print((mult >= 0) ? "x" : "/");
+              graphics.print((mult >= 0) ? mult : 1 - mult);
+            }
+            if (zoom_cursor >= ZOOM_OUT1) {
+              gfxIcon(x + 18, y + 1, DOWN_ICON, true);
 
-          graphics.clearRect(0, y + 10, 127, 20);
-          gfxPrint(x, y+10, "Slew=");
-          gfxPrint(HS::frame.output_slew[zoom_slot*2 + zoom_cursor-5]);
-          gfxPrint("%");
+              graphics.clearRect(0, y + 10, 127, 20);
+              gfxPrint(x, y+10, "Slew=");
+              gfxPrint(HS::frame.output_slew[zoom_slot*2 + zoom_cursor-ZOOM_OUT1]);
+              gfxPrint("%");
 
-          const int att = Atten(HS::frame.output_atten[zoom_slot*2 + zoom_cursor-5]);
-          gfxPrint(x, y+20, "Lvl=");
-          if (att < 0) gfxPrint("-");
-          graphics.printf("%d.%d%%", abs(att) / 10, abs(att) % 10);
-        }
-      } else {
-        if (CursorBlink()) {
-          const int x = 18 + 64*((zoom_cursor-1)%2);
-          const int y = 14 + 10*((zoom_cursor-1)/2);
-          gfxIcon(x, y, LEFT_ICON, true);
-        }
+              const int att = Atten(HS::frame.output_atten[zoom_slot*2 + zoom_cursor-ZOOM_OUT1]);
+              gfxPrint(x, y+20, "Lvl=");
+              if (att < 0) gfxPrint("-");
+              graphics.printf("%d.%d%%", abs(att) / 10, abs(att) % 10);
+            }
+          } else {
+            if (CursorBlink()) {
+              const int x = 18 + 64*((zoom_cursor-ZOOM_TRIG1)%2);
+              const int y = 14 + 10*((zoom_cursor-ZOOM_TRIG1)/2);
+              gfxIcon(x, y, LEFT_ICON, true);
+            }
+          }
+          break;
       }
 
       gfxDisplayInputMapEditor();
@@ -857,13 +553,15 @@ public:
           PokePopup(MIDI_POPUP);
 
         if (draw_applets) {
-          if (zoom_slot > -1) {
+          if (view_state == APPLET_FULLSCREEN) {
             DrawFullScreen();
+          } else if (view_state == APPLET_CONFIG) {
+            DrawAppletConfig();
           } else {
             for (int h = 0; h < 2; h++)
             {
                 int index = my_applet[h];
-                HS::get_applet(index, h)->BaseView();
+                HS::get_applet(index, HEM_SIDE(h))->BaseView();
             }
 
             if (select_mode == LEFT_HEMISPHERE) graphics.drawFrame(0, 0, 64, 64);
@@ -888,9 +586,45 @@ public:
         }
     }
 
+    void AppletRestart(HEM_SIDE slot) {
+      ForEachChannel(ch) {
+        const int chan = ch + slot * 2;
+        clock_m.SetMultiply(0, chan);
+        HS::trigmap[chan].SetGateInput(chan % 4);
+        HS::trigmap[chan].Reset(true);
+        HS::cvmap[chan].SetInput(chan);
+        HS::cvmap[chan].SetAtten(60);
+        HS::frame.output_slew[chan] = 0;
+        HS::frame.output_atten[chan] = 60;
+        HS::frame.clockoutskip[chan] = 0;
+        HS::frame.clockinskip[chan] = 0;
+      }
+      HS::get_applet(my_applet[slot], slot)->Restart();
+      HS::PokePopup(HS::MESSAGE_POPUP, "Applet Reset!");
+    }
+    void AppletCopy(HEM_SIDE slot) {
+      copy_src = slot;
+      HS::PokePopup(HS::MESSAGE_POPUP, "Applet Copied!");
+    }
+    void AppletPaste(int slot) {
+      if (slot == copy_src || copy_src < 0 || copy_src > RIGHT_HEMISPHERE) return;
+      SetApplet(HEM_SIDE(slot), my_applet[copy_src]);
+      HS::get_applet(my_applet[slot], HEM_SIDE(slot))->OnDataReceive(HS::get_applet(my_applet[copy_src], HEM_SIDE(copy_src))->OnDataRequest());
+      ForEachChannel(ch) {
+        const int dest = ch + slot * 2;
+        const int src = ch + copy_src * 2;
+        HS::frame.output_slew[dest] = HS::frame.output_slew[src];
+        HS::frame.output_atten[dest] = HS::frame.output_atten[src];
+        HS::frame.clockoutskip[dest] = HS::frame.clockoutskip[src];
+        HS::frame.clockinskip[dest] = HS::frame.clockinskip[src];
+      }
+      // TODO: input mappings? clock settings?
+      HS::PokePopup(HS::MESSAGE_POPUP, "Applet Pasted!");
+    }
+
     void DelegateEncoderPush(const UI::Event &event) {
         bool down = (event.type == UI::EVENT_BUTTON_DOWN);
-        int h = (event.control == OC::CONTROL_BUTTON_L) ? LEFT_HEMISPHERE : RIGHT_HEMISPHERE;
+        HEM_SIDE h = (event.control == OC::CONTROL_BUTTON_L) ? LEFT_HEMISPHERE : RIGHT_HEMISPHERE;
 
         if (view_state == CONFIG_MENU) {
             // button release for config screen
@@ -907,47 +641,56 @@ public:
         }
 
         // button release
-        if (zoom_slot > -1) {
+        if (view_state == APPLET_FULLSCREEN) {
+          HS::get_applet(my_applet[zoom_slot], HEM_SIDE(zoom_slot))->OnButtonPress();
+          return;
+        }
+        if (view_state == APPLET_CONFIG) {
           switch (zoom_cursor) {
-            case -1:
-            {
-              int index = my_applet[zoom_slot];
-              HS::get_applet(index, zoom_slot)->OnButtonPress();
+            case ZOOM_RESET:
+              AppletRestart(HEM_SIDE(zoom_slot));
+              ExitFullScreen();
               break;
-            }
-
-            case 0:
+            case ZOOM_COPY:
+              AppletCopy(HEM_SIDE(zoom_slot));
+              ExitFullScreen();
+              break;
+            case ZOOM_PASTE:
+              AppletPaste(zoom_slot);
+              ExitFullScreen();
+              break;
+            case ZOOM_PICK_APPLET:
               if (zoom_slot == select_mode) {
                 SetApplet(HEM_SIDE(zoom_slot), next_applet[zoom_slot]);
-                SetFullScreen(-1);
+                ExitFullScreen();
               } else
                 select_mode = zoom_slot;
               break;
-            //// 0=select; 1,2=trigmap; 3,4=cvmap; 5,6=outmode
-            case 3:
-            case 4:
+            case ZOOM_CV1:
+            case ZOOM_CV2:
               if (CheckEditInputMapPress(
                     zoom_cursor,
-                    IndexedInput(3, cvmap[zoom_slot*2]),
-                    IndexedInput(4, cvmap[zoom_slot*2+1])
+                    IndexedInput(ZOOM_CV1, cvmap[zoom_slot*2]),
+                    IndexedInput(ZOOM_CV2, cvmap[zoom_slot*2+1])
                   ))
                 break;
-            case 1:
-            case 2:
+            case ZOOM_TRIG1:
+            case ZOOM_TRIG2:
               if (h == RIGHT_HEMISPHERE && CheckEditInputMapPress(
                     zoom_cursor,
-                    IndexedInput(1, trigmap[zoom_slot*2]),
-                    IndexedInput(2, trigmap[zoom_slot*2+1])
+                    IndexedInput(ZOOM_TRIG1, trigmap[zoom_slot*2]),
+                    IndexedInput(ZOOM_TRIG2, trigmap[zoom_slot*2+1])
                   ))
                 break;
-            case 5:
-            case 6:
+            case ZOOM_OUT1:
+            case ZOOM_OUT2:
             default:
               isEditing = !isEditing;
               break;
           }
           return;
         }
+
         if (select_mode == h) {
             select_mode = -1; // Pushing a button for the selected side turns off select mode
         } else if (!clock_setup) {
@@ -957,84 +700,105 @@ public:
         }
     }
 
+    // returns true if combo detected and release should be ignored
+    bool CheckButtonCombos(const UI::Event &event) {
+      if (event.mask == (OC::CONTROL_BUTTON_A | OC::CONTROL_BUTTON_B)) {
+        ExitFullScreen();
+        preset_cursor = 0;
+        HS::popup_tick = 0;
+        clock_setup = true;
+        return true;
+      }
+
+      // B + left encoder: Save Preset
+      if (event.mask == (OC::CONTROL_BUTTON_B | OC::CONTROL_BUTTON_L)) {
+        clock_setup = false;
+        ShowPresetSelector(SAVE_PRESET);
+        return true;
+      }
+
+      // B + right encoder: Global Configuration
+      if (event.mask == (OC::CONTROL_BUTTON_B | OC::CONTROL_BUTTON_R)) {
+        clock_setup = false;
+        ToggleConfigMenu();
+        return true;
+      }
+
+      return false;
+    }
+
     void DelegateSelectButtonPush(const UI::Event &event) {
-        bool down = (event.type == UI::EVENT_BUTTON_DOWN);
-        const int hemisphere = (event.control == OC::CONTROL_BUTTON_A) ? LEFT_HEMISPHERE : RIGHT_HEMISPHERE;
+      if (event.type == UI::EVENT_BUTTON_DOWN) return;
 
-        if (!down && (preset_cursor || view_state != APPLETS)) {
-            // cancel preset select, or config screen on select button release
-            preset_cursor = 0;
-            view_state = APPLETS;
-            HS::popup_tick = 0;
-            return;
-        }
+      const HEM_SIDE hemisphere = (event.control == OC::CONTROL_BUTTON_A)
+                             ? LEFT_HEMISPHERE : RIGHT_HEMISPHERE;
 
-        if (clock_setup && !down) {
-            clock_setup = 0; // Turn off clock setup with any single-click button release
-            return;
-        }
+      if (preset_cursor || view_state == CONFIG_MENU) {
+        preset_cursor = 0;
+        HS::popup_tick = 0;
+        ExitFullScreen();
+        first_click = -1;
+        return;
+      }
 
-        // -- button down
-        if (down) {
-            // dual press for Clock Setup... check first_click, so we only process the 2nd button event
-            if (event.mask == (OC::CONTROL_BUTTON_A | OC::CONTROL_BUTTON_B) && hemisphere != first_click) {
-                clock_setup = 1;
-                SetFullScreen(-1);
-                select_mode = -1;
-                ClearEditInputMap();
-                OC::ui.SetButtonIgnoreMask(); // ignore button release
-                return;
-            }
+      if (clock_setup) {
+        clock_setup = false;
+        first_click = -1;
+        return;
+      }
 
-            if (HS::get_tick() - click_tick < HEMISPHERE_DOUBLE_CLICK_TIME) {
-                // This is a double-click on one button. Activate corresponding help screen and deactivate select mode.
-                if (hemisphere == first_click)
-                    SetFullScreen(hemisphere);
+      // Long hold and release for fullscreen
+      if (event.type == UI::EVENT_BUTTON_LONG_RELEASE) {
+        if (view_state == APPLET_FULLSCREEN && zoom_slot == hemisphere)
+          ExitFullScreen();
+        else
+          SetFullScreen(hemisphere);
 
-                // reset double-click timer either way
-                click_tick = 0;
-                OC::ui.SetButtonIgnoreMask(); // ignore button release
-                return;
-            }
+        first_click = -1;
+        return;
+      }
 
-            // -- Single click
-            // If a help screen is already selected, and the button is for
-            // the opposite one, go to the other help screen
-            if (zoom_slot > -1) {
-                if (zoom_slot != hemisphere) {
-                    SetFullScreen(hemisphere);
-                    OC::ui.SetButtonIgnoreMask(); // ignore release
-                }
-                else if (!HS::get_applet(my_applet[hemisphere], hemisphere)->EditMode()) {
-                    SetFullScreen(-1); // Exit help screen if same button is clicked
-                    OC::ui.SetButtonIgnoreMask(); // ignore release
-                }
-            }
+      HemisphereApplet* applet =
+        HS::get_applet(my_applet[hemisphere], HEM_SIDE(hemisphere));
 
-            // mark this single click
-            click_tick = HS::get_tick();
-            first_click = hemisphere;
-            return;
-        }
+      // Select button becomes AUX while editing a visible applet
+      if ((view_state == APPLETS ||
+          (view_state == APPLET_FULLSCREEN && zoom_slot == hemisphere))
+          && applet->EditMode()) {
+        applet->AuxButton();
+        first_click = -1;
+        return;
+      }
 
-        // -- button release
-        if (!clock_setup) {
-          const int index = my_applet[hemisphere];
-          HemisphereApplet* applet = HS::get_applet(index, hemisphere);
+      // Double-click for applet configuration
+      if (first_click == hemisphere &&
+          HS::get_tick() - click_tick < HEMISPHERE_DOUBLE_CLICK_TIME) {
+        SetAppletConfig(hemisphere);
+        first_click = -1;
+        return;
+      }
 
-          if (applet->EditMode()) {
-            // select button becomes aux button while editing a param
-            applet->AuxButton();
-            click_tick = 0;
-          } else {
-            if (hemisphere == select_mode) select_mode = -1; // Exit Select Mode if same button is pressed
-            else select_mode = hemisphere;
-          }
-        }
+      click_tick = HS::get_tick();
+      first_click = hemisphere;
+
+      if (view_state == APPLET_CONFIG) {
+        if (zoom_slot != hemisphere)
+          SetAppletConfig(hemisphere);
+        else
+          ExitFullScreen();
+      } else if (view_state == APPLET_FULLSCREEN) {
+        if (zoom_slot != hemisphere)
+          SetFullScreen(hemisphere);
+        else
+          ExitFullScreen();
+      } else {
+        // Original Hemisphere applet selection
+        select_mode = (select_mode == hemisphere) ? -1 : hemisphere;
+      }
     }
 
     void DelegateEncoderMovement(const UI::Event &event) {
-        HEM_SIDE h = (event.control == OC::CONTROL_ENCODER_L) ? LEFT_HEMISPHERE : RIGHT_HEMISPHERE;
+        const HEM_SIDE h = (event.control == OC::CONTROL_ENCODER_L) ? LEFT_HEMISPHERE : RIGHT_HEMISPHERE;
         const int increment = event.value;
 
         if (HS::q_edit) {
@@ -1060,47 +824,44 @@ public:
           return;
         }
 
-        // Fullscreen cursor stuff
-        if (zoom_slot > -1) {
-          if (select_mode == zoom_slot) ChangeApplet(HEM_SIDE(zoom_slot), increment);
-          else if (!isEditing && LEFT_HEMISPHERE == h) // left enc jumps between applet or config
-            zoom_cursor = (event.value > 0)? 0 : -1;
-          else if (zoom_cursor < 0) { // right enc is normal applet behavior
-            int index = my_applet[zoom_slot];
-            HS::get_applet(index, zoom_slot)->OnEncoderMove(increment);
-          } else if (isEditing) { // either enc changes config value
-            switch (zoom_cursor)
-            {
-              case 1:
-              case 2:
+        if (view_state == APPLET_FULLSCREEN) {
+          HS::get_applet(my_applet[zoom_slot], HEM_SIDE(zoom_slot))->OnEncoderMove(increment);
+        } else if (view_state == APPLET_CONFIG) {
+            if (select_mode == zoom_slot)
+              ChangeApplet(HEM_SIDE(zoom_slot), increment);
+            else if (isEditing) { // enc changes value
+              switch (zoom_cursor)
               {
-                int chan = zoom_slot*2 + zoom_cursor - 1;
-                if (h == LEFT_HEMISPHERE) {
-                  clock_m.SetMultiply(clock_m.GetMultiply(chan) + increment, chan);
-                } else if (!EditSelectedInputMap(increment))
-                  HS::trigmap[zoom_slot*2 + zoom_cursor - 1].ChangeSource(increment);
-                break;
+                case ZOOM_TRIG1:
+                case ZOOM_TRIG2:
+                {
+                  const int chan = zoom_slot*2 + zoom_cursor - ZOOM_TRIG1;
+                  if (h == LEFT_HEMISPHERE) {
+                    clock_m.SetMultiply(clock_m.GetMultiply(chan) + increment, chan);
+                  } else if (!EditSelectedInputMap(increment))
+                    HS::trigmap[chan].ChangeSource(increment);
+                  break;
+                }
+                case ZOOM_CV1:
+                case ZOOM_CV2:
+                  if (!EditSelectedInputMap(increment))
+                    HS::cvmap[zoom_slot*2 + zoom_cursor - ZOOM_CV1].ChangeSource(increment);
+                  break;
+                case ZOOM_OUT1:
+                case ZOOM_OUT2:
+                  if (h == LEFT_HEMISPHERE)
+                    HS::frame.NudgeAtten(zoom_slot*2 + zoom_cursor - ZOOM_OUT1, increment);
+                  else
+                    HS::frame.NudgeSlew(zoom_slot*2 + zoom_cursor - ZOOM_OUT1, increment);
+                  break;
+                default:
+                  isEditing = false;
+                  break;
               }
-              case 3:
-              case 4:
-                if (!EditSelectedInputMap(increment))
-                  HS::cvmap[zoom_slot*2 + zoom_cursor - 3].ChangeSource(increment);
-                break;
-              case 5:
-              case 6:
-                if (h == LEFT_HEMISPHERE)
-                  HS::frame.NudgeAtten(zoom_slot*2 + zoom_cursor - 5, increment);
-                else
-                  HS::frame.NudgeSlew(zoom_slot*2 + zoom_cursor - 5, increment);
-                break;
-              default:
-                isEditing = false;
-                break;
+            } else { // enc moves cursor
+              zoom_cursor = constrain(zoom_cursor + increment, 0, ZOOM_COUNT - 1);
+              ResetCursor();
             }
-          } else { // right enc moves cursor
-            zoom_cursor = constrain(zoom_cursor + increment, 0, 6);
-            ResetCursor();
-          }
         } else if (select_mode == h) {
           // old style select mode
           ChangeApplet(h, increment);
@@ -1112,25 +873,48 @@ public:
     }
 
     void ToggleConfigMenu() {
-      if (view_state != CONFIG_MENU) {
-        view_state = CONFIG_MENU;
-        //SetFullScreen(-1);
+      if (view_state == CONFIG_MENU) {
+        preset_cursor = 0;
+        HS::popup_tick = 0;
+        ExitFullScreen();
       } else {
-        view_state = APPLETS;
+        ExitFullScreen();
+        view_state = CONFIG_MENU;
       }
     }
-    void ShowPresetSelector() {
-        view_state = CONFIG_MENU;
-        config_cursor = LOAD_PRESET;
-        preset_cursor = preset_id + 1;
+
+    void ShowPresetSelector(int cursor = LOAD_PRESET) {
+      ExitFullScreen();
+      view_state = CONFIG_MENU;
+      config_page = LOADSAVE_POPUP;
+      config_cursor = cursor;
+      preset_cursor = constrain(preset_id + 1, 1, HEM_NR_OF_PRESETS);
+    }
+
+    void ExitFullScreen() {
+      if (select_mode > -1)
+        next_applet[select_mode] = my_applet[select_mode];
+
+      view_state = APPLETS;
+      zoom_slot = -1;
+      isEditing = false;
+      ClearEditInputMap();
+      select_mode = -1;
     }
 
     void SetFullScreen(int hemisphere) {
-        zoom_slot = hemisphere;
-        select_mode = -1;
-        isEditing = false;
-        ClearEditInputMap();
+      ExitFullScreen();
+      zoom_slot = hemisphere;
+      view_state = APPLET_FULLSCREEN;
     }
+
+    void SetAppletConfig(int hemisphere) {
+      ExitFullScreen();
+      zoom_slot = hemisphere;
+      next_applet[hemisphere] = my_applet[hemisphere];
+      view_state = APPLET_CONFIG;
+    }
+
 
 private:
     int preset_id = -1;
@@ -1146,16 +930,28 @@ private:
 
     int select_mode = -1;
     int zoom_slot; // Which of the hemispheres (if any) is in fullscreen/help mode, -1 if none
-    int zoom_cursor; // 0=select; 1,2=trigmap; 3,4=cvmap; 5,6=outmode
+    int zoom_cursor;
+    int copy_src = -1;
+
+    enum HemZoomCursor {
+      ZOOM_RESET, ZOOM_COPY, ZOOM_PASTE,
+      ZOOM_PICK_APPLET,
+      ZOOM_TRIG1, ZOOM_TRIG2,
+      ZOOM_CV1, ZOOM_CV2,
+      ZOOM_OUT1, ZOOM_OUT2,
+
+      ZOOM_COUNT
+    };
+
+
     uint32_t click_tick; // Measure time between clicks for double-click
     int first_click; // The first button pushed of a double-click set, to see if the same one is pressed
-
-    elapsedMicros timeout = 0;
 
     // State machine
     enum HEMView {
       APPLETS,
-      //APPLET_FULLSCREEN,
+      APPLET_FULLSCREEN,
+      APPLET_CONFIG,
       CONFIG_MENU,
       PRESET_PICKER,
       CLOCK_SETUP,
@@ -1288,15 +1084,11 @@ private:
         }
     }
     void DeletePreset(int id) {
-#ifdef __IMXRT1062__
       uint16_t preset_key = id << 9;
       // non-global values are all 0-99 in the enum
       for (int i = 0; i < 100; ++i) {
         PhzConfig::deleteKey(preset_key | i);
       }
-#else
-      hem_presets[id].SetAppletId(0, 0);
-#endif
     }
     void ConfigButtonPush(int h) {
         if (preset_cursor) {
@@ -1538,27 +1330,22 @@ private:
         gfxDisplayInputMapEditor();
     }
 
-    bool isValidPreset(int id) {
-#ifdef __IMXRT1062__
+    bool isValidPreset(int id) const {
       uint64_t data;
       return PhzConfig::getValue(id << 9 | APPLET_METADATA_KEY, data);
-#else
-      return hem_presets[id].is_valid();
-#endif
     }
 
-    HemisphereApplet* GetApplet(int id, size_t h) const {
-        // TODO: names and icons should be static... then again,
-        //       using get_applet() will make sure applets are available
-        //       as soon as presets are enumerated
-#ifdef __IMXRT1062__
-        uint64_t data = 0;
-        PhzConfig::getValue(id << 9 | APPLET_METADATA_KEY, data);
-        int idx = HS::get_applet_index_by_id( Unpack(data, PackLocation{h*8, 8}) );
-        return HS::get_applet(idx, h);
-#else
-        return hem_presets[id].GetApplet(h);
-#endif
+    const uint8_t* GetAppletIcon(int id, size_t h) const {
+      uint64_t data = 0;
+      PhzConfig::getValue(id << 9 | APPLET_METADATA_KEY, data);
+      int idx = HS::get_applet_index_by_id( Unpack(data, PackLocation{h*8, 8}) );
+      return HS::get_applet_icon(idx);
+    }
+    const char* GetAppletName(int id, size_t h) const {
+      uint64_t data = 0;
+      PhzConfig::getValue(id << 9 | APPLET_METADATA_KEY, data);
+      int idx = HS::get_applet_index_by_id( Unpack(data, PackLocation{h*8, 8}) );
+      return HS::get_applet_name(idx);
     }
     void DrawPresetSelector() const {
         const char * const hdrtxt[] = { "DEL!", "Load", "Save", "???" };
@@ -1580,11 +1367,11 @@ private:
             if (!isValidPreset(i))
                 gfxPrint(18, y, "(empty)");
             else {
-                gfxIcon(18, y, GetApplet(i, 0)->applet_icon());
-                gfxPrint(26, y, GetApplet(i, 0)->applet_name());
+                gfxIcon(18, y, GetAppletIcon(i, 0));
+                gfxPrint(26, y, GetAppletName(i, 0));
                 gfxPrint(", ");
-                gfxPrint(GetApplet(i, 1)->applet_name());
-                gfxIcon(120, y, GetApplet(i, 1)->applet_icon(), true);
+                gfxPrint(GetAppletName(i, 1));
+                gfxIcon(120, y, GetAppletIcon(i, 1), true);
             }
 
             y += 10;
@@ -1594,12 +1381,8 @@ private:
 };
 
 void ReceiveManagerSysEx() {
-#ifdef __IMXRT1062__
     // TODO: reimplement SysEx backup
-#else
-    if (hem_active_preset)
-        hem_active_preset->OnReceiveSysEx();
-#endif
+    //if (hem_active_preset) hem_active_preset->OnReceiveSysEx();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1611,34 +1394,12 @@ void AppHemisphere::Init() {
   BaseStart();
 }
 
-#ifdef __IMXRT1062__
 size_t AppHemisphere::SaveAppData(util::StreamBufferWriter &stream_buffer) const {
   return 0;
 }
 size_t AppHemisphere::RestoreAppData(util::StreamBufferReader &stream_buffer) {
   return 0;
 }
-#else
-size_t AppHemisphere::SaveAppData(util::StreamBufferWriter &stream_buffer) const {
-  StoreExtras();
-
-  for (int i = 0; i < HEM_NR_OF_PRESETS + 1; ++i) {
-    hem_presets[i].Save(stream_buffer);
-  }
-  return stream_buffer.written();
-}
-
-size_t AppHemisphere::RestoreAppData(util::StreamBufferReader &stream_buffer) {
-  for (int i = 0; i < HEM_NR_OF_PRESETS + 1; ++i) {
-    hem_presets[i].Restore(stream_buffer);
-  }
-
-  // using secret hidden preset for extra data
-  LoadExtras();
-
-  return stream_buffer.read();
-}
-#endif
 
 void AppHemisphere::Process(OC::IOFrame *ioframe) {
   BaseController(ioframe);
@@ -1678,7 +1439,6 @@ void AppHemisphere::HandleAppEvent(OC::AppEvent event) {
 }
 
 void AppHemisphere::Loop() {
-    mainloop();
 }
 
 void AppHemisphere::DrawMenu() const {
@@ -1753,6 +1513,13 @@ void AppHemisphere::HandleButtonEvent(const UI::Event &event) {
           break;
         }
 
+        if (CheckButtonCombos(event)) {
+          click_tick = 0;
+          first_click = -1;
+          OC::ui.SetButtonIgnoreMask(event.mask);
+          break;
+        }
+
         // most button-down events fall through here
       case UI::EVENT_BUTTON_PRESS:
         if (event.control == OC::CONTROL_BUTTON_A || event.control == OC::CONTROL_BUTTON_B) {
@@ -1764,10 +1531,14 @@ void AppHemisphere::HandleButtonEvent(const UI::Event &event) {
         break;
 
       case UI::EVENT_BUTTON_LONG_PRESS:
-        if (event.control == OC::CONTROL_BUTTON_B) ToggleConfigMenu();
-            break;
+        break;
 
-        case UI::EVENT_BUTTON_LONG_RELEASE:
+      case UI::EVENT_BUTTON_LONG_RELEASE:
+            if (event.control == OC::CONTROL_BUTTON_A ||
+                event.control == OC::CONTROL_BUTTON_B) {
+              DelegateSelectButtonPush(event);
+              break;
+            }
             if (event.control == OC::CONTROL_BUTTON_L) ToggleClockRun();
             if (event.control == OC::CONTROL_BUTTON_R) OC::ui.JumpToMenu();
             break;

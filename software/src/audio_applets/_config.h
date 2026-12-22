@@ -9,7 +9,6 @@
 #include "../Audio/AudioMixer.h"
 #include "../Audio/AudioPassthrough.h"
 #include "../Audio/AudioVCA.h"
-#include "../Audio/InterpolatingStream.h"
 
 // hacks to effectively rewrite part of the applet boilerplate,
 // making names and icons static
@@ -25,6 +24,7 @@
 #include "DynamicsApplet.h"
 #include "FilterFolderApplet.h"
 #include "InputApplet.h"
+#include "LooperApplet.h"
 #include "LadderApplet.h"
 #include "MidSideApplet.h"
 #include "OscApplet.h"
@@ -49,71 +49,85 @@
 #include "WTVCOApplet.h"
 #include "HarmOscApplet.h"
 #include "AbyssApplet.h"
-#include "AnimorfApplet.h"
+//#include "AnimorfApplet.h"
+#include "CloudverbApplet.h"
+#include "LimiterApplet.h"
+// #include "VoiceApplet.h"
+#include "BraidsVoiceApplet.h"
+// #include "CoralVoiceApplet.h"
+
 
 #undef applet_name
 #undef applet_icon
 
 const size_t NUM_SLOTS = 5;
 
-Factory<AudioEffectReverbSchroeder, 8> HemisphereAudioApplet::bung_factory;
-// Factory<AudioEffectFreeverb, 8> HemisphereAudioApplet::verb_factory;
-Factory<AudioEffectDynamics, 20> HemisphereAudioApplet::compressor_factory;
+Factory<AudioEffectReverbSchroederF32, 8> HemisphereAudioApplet::bung_factory;
+Factory<AudioEffectFreeverbF32, 8> HemisphereAudioApplet::verb_factory;
+Factory<AudioEffectDynamicsF32, 20> HemisphereAudioApplet::compressor_f32_factory;
 
 // TODO: categories
 constexpr Registry mono_applets = Registry<HemisphereAudioApplet, NUM_SLOTS * 2
-    , DeclareFancyApplet<PassthruApplet<MONO>>
-    , DeclareFancyApplet<InputApplet<MONO>>
-    , DeclareFancyApplet<UpsampledApplet<MONO>>
+    , DeclareFancyApplet<PassthruApplet>
+    , DeclareFancyApplet<InputApplet>
+    , DeclareFancyApplet<UpsampledApplet>
+    // , DeclareFancyApplet<VoiceApplet>
+    , DeclareFancyApplet<BraidsVoiceApplet>
+    , DeclareFancyApplet<CloudverbApplet>
+    , DeclareFancyApplet<LooperApplet>
     , DeclareFancyApplet<OscApplet>
     , DeclareFancyApplet<HandSawApplet>
     , DeclareFancyApplet<HarmOscApplet>
     , DeclareFancyApplet<FMDrumApplet>
-    , DeclareFancyApplet<WavPlayerApplet<MONO>>
-//    , DeclareFancyApplet<OneShotPlayerApplet<MONO>>
-    , DeclareFancyApplet<VcaApplet<MONO>>
-    , DeclareFancyApplet<LadderApplet<MONO>>
-    , DeclareFancyApplet<FilterFolderApplet<MONO>>
-    , DeclareFancyApplet<DelayApplet<MONO>>
-    , DeclareFancyApplet<AbyssApplet<STEREO>>
-    // , DeclareFancyApplet<AnimorfApplet<MONO>>
+    , DeclareFancyApplet<WavPlayerApplet>
+    , DeclareFancyApplet<OneShotPlayerApplet>
+    , DeclareFancyApplet<VcaApplet>
+    , DeclareFancyApplet<LadderApplet>
+    , DeclareFancyApplet<FilterFolderApplet>
+    , DeclareFancyApplet<DelayApplet>
+    , DeclareFancyApplet<AbyssApplet>
+    // , DeclareFancyApplet<AnimorfApplet>
     , DeclareFancyApplet<PhazerApplet>
     // , DeclareFancyApplet<ReverbApplet>
     , DeclareFancyApplet<BungverbApplet>
-    , DeclareFancyApplet<DynamicsApplet<MONO>>
-    , DeclareFancyApplet<ThreeBandzApplet<MONO>>
-    , DeclareFancyApplet<TuneTrackerApplet<MONO>>
-    , DeclareFancyApplet<GlitchApplet<MONO>>
-    , DeclareFancyApplet<GritApplet<MONO>>
-    // , DeclareFancyApplet<MistyApplet<MONO>>
+    , DeclareFancyApplet<DynamicsApplet>
+    , DeclareFancyApplet<ThreeBandzApplet>
+    , DeclareFancyApplet<LimiterApplet>
+    , DeclareFancyApplet<TuneTrackerApplet>
+    , DeclareFancyApplet<GlitchApplet>
+    , DeclareFancyApplet<GritApplet>
+    , DeclareFancyApplet<MistyApplet>
     , DeclareFancyApplet<AdvKrpsStrngApplet>
     , DeclareFancyApplet<WTVCOApplet>
+    , DeclareFancyApplet<ModalResonatorApplet>
 #ifndef AUDIO_INTERFACE
-    , DeclareFancyApplet<ModalResonatorApplet<MONO>>
-    , DeclareFancyApplet<WavRecorderApplet<MONO>>
+    , DeclareFancyApplet<WavRecorderApplet>
 #endif
 >{};
 
 constexpr Registry stereo_applets = Registry<HemisphereAudioApplet, NUM_SLOTS
-  , DeclareFancyApplet<PassthruApplet<STEREO>>
-  , DeclareFancyApplet<InputApplet<STEREO>>
-  , DeclareFancyApplet<UpsampledApplet<STEREO>>
+  , DeclareFancyApplet<PassthruApplet>
+  , DeclareFancyApplet<InputApplet>
+  , DeclareFancyApplet<UpsampledApplet>
   , DeclareFancyApplet<CrosspanApplet>
   , DeclareFancyApplet<MidSideApplet>
-  , DeclareFancyApplet<VcaApplet<STEREO>>
-  , DeclareFancyApplet<DynamicsApplet<STEREO>>
-  , DeclareFancyApplet<ThreeBandzApplet<STEREO>>
-  , DeclareFancyApplet<DelayApplet<STEREO>>
-  , DeclareFancyApplet<AbyssApplet<STEREO>>
-  // , DeclareFancyApplet<AnimorfApplet<STEREO>>
-  , DeclareFancyApplet<LadderApplet<STEREO>>
-  , DeclareFancyApplet<FilterFolderApplet<STEREO>>
-  , DeclareFancyApplet<WavPlayerApplet<STEREO>>
-//  , DeclareFancyApplet<OneShotPlayerApplet<STEREO>>
+  , DeclareFancyApplet<VcaApplet>
+  , DeclareFancyApplet<DynamicsApplet>
+  , DeclareFancyApplet<ThreeBandzApplet>
+  , DeclareFancyApplet<LimiterApplet>
+  , DeclareFancyApplet<DelayApplet>
+  , DeclareFancyApplet<CloudverbApplet>
+  , DeclareFancyApplet<AbyssApplet>
+  // , DeclareFancyApplet<AnimorfApplet>
+  , DeclareFancyApplet<LadderApplet>
+  , DeclareFancyApplet<FilterFolderApplet>
+  , DeclareFancyApplet<WavPlayerApplet>
+  , DeclareFancyApplet<OneShotPlayerApplet>
+  , DeclareFancyApplet<ModalResonatorApplet>
 #ifndef AUDIO_INTERFACE
-  , DeclareFancyApplet<ModalResonatorApplet<STEREO>>
-  , DeclareFancyApplet<WavRecorderApplet<STEREO>>
+  , DeclareFancyApplet<WavRecorderApplet>
 #endif
+  , DeclareFancyApplet<LooperApplet>
 >{};
 
 static constexpr auto mono_appletIds = mono_applets.getIds();
@@ -121,40 +135,6 @@ constexpr int MONO_POOL_SIZE = mono_appletIds.size();
 
 static constexpr auto stereo_appletIds = stereo_applets.getIds();
 constexpr int STEREO_POOL_SIZE = stereo_appletIds.size();
-
-/*DMAMEM std::tuple<*/
-/*  PassthruApplet<MONO>,*/
-/*  InputApplet<MONO>,*/
-/*  HandSawApplet,*/
-/*  HarmOscApplet,*/
-/*  UpsampledApplet<MONO>,*/
-/*  OscApplet,*/
-/*  FMDrumApplet,*/
-/*  WavPlayerApplet<MONO>,*/
-/*  OneShotPlayerApplet<MONO>,*/
-/*  AdvKrpsStrngApplet,*/
-/*  WTVCOApplet,*/
-/*  ModalResonatorApplet<MONO>,*/
-/*  >*/
-/*    mono_input_pool[2];*/
-/*DMAMEM std::tuple<*/
-/*  PassthruApplet<STEREO>,*/
-/*  InputApplet<STEREO>,*/
-/*  WavPlayerApplet<STEREO>,*/
-/*  OneShotPlayerApplet<STEREO>,*/
-/*  UpsampledApplet<STEREO>>*/
-/*    stereo_input_pool;*/
-
-// Helper to extract the tuple type from an array... thanks ChatGPT...
-template <typename ArrayType>
-using Unwrap = typename std::remove_reference<
-  typename std::remove_extent<ArrayType>::type>::type;
-
-// Compute sizes using deduced tuple types
-/*constexpr size_t MONO_INPUT_POOL_SIZE = std::tuple_size<Unwrap<decltype(mono_input_pool)>>::value;*/
-/*constexpr size_t STEREO_INPUT_POOL_SIZE = std::tuple_size<Unwrap<decltype(stereo_input_pool)>>::value;*/
-/*constexpr size_t MONO_PROCESSORS_POOL_SIZE = std::tuple_size<Unwrap<Unwrap<decltype(mono_processors_pool)>>>::value;*/
-/*constexpr size_t STEREO_PROCESSORS_POOL_SIZE = std::tuple_size<Unwrap<decltype(stereo_processors_pool)>>::value;*/
 
 #include "../AudioAppletSubapp.h"
 

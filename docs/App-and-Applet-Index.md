@@ -25,6 +25,7 @@ Not everything can fit at once on Teensy 3.2 hardware, but you can use the [defa
  * [Low-rents](Low-rents) - Lorenz attractor
  * [Meta-Q](Meta-Q) - Dual sequenced quantizer
  * [Neural Net](Neural-Net) - 6 Neuron logic processor
+ * [Octopus](Octopus) - 8 LFOs on one rate, free-running with drift or clocked (O.R.N.8)
  * [Quadraturia](Quadraturia) - Quadrature wavetable LFO
  * [Quantermain](Quantermain) - Quad quantizer
  * [References](References) - Tuning utility
@@ -54,6 +55,7 @@ Newer ORN8 hardware (T41) hosts the same set of Applets, four at a time, inside 
 * [ASR](ASR) - Analog Shift Register
 * [AttenOff](AttenOff) - Attenu-vert, Offset, and Mix inputs (now with +/-200% range, mix control)
 * [Binary Counter](Binary-Counter) - 1 bit per input, output as voltage
+* [BeatCount](BeatCount) - bar : beat : quarter counter with phrase boxes, beat clock and bar trigger outputs (Padbangers)
 * [BitBeat](BitBeat) - ByteBeats algorithms from Viznutcracker, in an applet
 * [BootsNCat](BootsNCat) - Noisy percussion
 * [Brancher](Brancher) - Bernoulli gate
@@ -172,7 +174,7 @@ _(note: T41 Audio Applets are not included here)_
 | ------------------------ | ------------------------   | --------------------- |
 |**Accent Sequencer**       | [Palimpsest](Palimpsest)                                                                                                                                                        |                                                                                          |
 | **Analog Logic**            | [Calculate](Calculate)                                                                                                                                                         |                                                                                          |
-| **Clock Modulator**          | [ClockDivider](ClockDivider), [ClockSkip](Clock-Skipper), [DivSeq](DivSeq), [Metronome](Metronome), [PolyDiv](PolyDiv), [ProbDiv](ProbDiv), [ResetClk](Reset-Clock), [Shuffle](Shuffle)                                         |                                                                                          |
+| **Clock Modulator**          | [BeatCount](BeatCount), [ClockDivider](ClockDivider), [ClockSkip](Clock-Skipper), [DivSeq](DivSeq), [Metronome](Metronome), [PolyDiv](PolyDiv), [ProbDiv](ProbDiv), [ResetClk](Reset-Clock), [Shuffle](Shuffle)                                         |                                                                                          |
 | **CV Recorder**              | [ASR](ASR), [CVRec](CV-Recorder)                                                                                                                                                 |                                                                                          |
 | **Digital Logic**            | [Binary Counter](Binary-Counter), [Compare](Compare), [Cumulus](Cumulus), [Logic](Logic), [Schmitt](Schmitt-Trigger), [TL Neuron](Threshold-Logic-Neuron), [Trending](Trending)                                                         | [Neural Net](Neural-Net)                                                                             |
 | **Delay**                    | [Dr. LoFi](Dr.-LoFi), [GateDelay](Gate-Delay)  |   |
@@ -180,7 +182,7 @@ _(note: T41 Audio Applets are not included here)_
 | **Effect**                   | [Dr. LoFi](Dr.-LoFi)    |                      |
 | **Envelope Follower**        | [EnvFollow](Envelope-Follower), [Slew](Slew)   |                 |
 | **Envelope Generator**       | [ADSR](ADSR-EG), [AD EG](AD-EG), [Ebb & LFO](Ebb-&-LFO), [EnvSeq](EnvSeq), [VectorEG](VectorEG)  | [Piqued](Piqued), [Dialectic Ping Pong](Dialectic-Ping-Pong) |
-| **LFO**                      | [Ebb & LFO](Ebb-&-LFO), [LowerRenz](LowerRenz), [Relabi](Relabi), [VectorLFO](VectorLFO)   | [Quadraturia](Quadraturia) |
+| **LFO**                      | [Ebb & LFO](Ebb-&-LFO), [LowerRenz](LowerRenz), [Relabi](Relabi), [VectorLFO](VectorLFO)   | [Octopus](Octopus), [Quadraturia](Quadraturia) |
 | **MIDI**                     | [MIDI In](MIDI-Input), [MIDI Out](MIDI-Out) _(See also: [MIDI Maps](MIDI-Maps), [Auto MIDI Output](Hemisphere-General-Settings#auto-midi-output))_   | [Captain MIDI](Captain-MIDI) |
 | **Mixer**                    | [AttenOff](AttenOff), [Calculate](Calculate), [Combin8](Combin8), [Panner](Panner), [Squanch](Squanch), [Xfader](Xfader) |    |
 | **Modulation Source**        | [GameOfLife](GameOfLife), [Relabi](Relabi) [Stairs](Stairs), [VectorMorph](VectorMorph) | [Low-rents](Low-rents), [Pong](Pong) |

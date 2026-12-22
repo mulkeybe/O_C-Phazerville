@@ -28,23 +28,23 @@
 
 // per bank file
 static constexpr int QUAD_PRESET_COUNT = 32;
+static constexpr int AUDIO_MAGIC_OFFSET = 1024; // something bigger than PRESET_COUNT, just for runtime
 static constexpr int PRESET_FILE_REVISION = 1;
 
 using namespace HS;
-
-void QuadrantSysExHandler();
 
 OC_APP_CLASS(AppQuadrants, TWOCCS("QS"), "Quadrants", "4x Applets"),
   public HSApplication {
 public:
   OC_APP_INTERFACE_DECLARE(AppQuadrants, 0);
 
-    void Start() {
+    FLASHMEM void Start() {
         audio_app.Init();
 
         //bank_filename[16] = "BANK_000.DAT";
         bank_num = 0;
         preset_id = -1;
+        audio_preset_id = -1;
         queued_preset = -1;
         preset_cursor = 0;
 
@@ -55,7 +55,7 @@ public:
 
         select_mode = -1;
         zoom_slot = HEM_SIDE(0);
-        zoom_cursor = 0;
+        zoom_cursor = ZOOM_PICK_APPLET;
         click_tick = 0;
         first_click = -1;
 
@@ -69,18 +69,18 @@ public:
         //SetApplet(HEM_SIDE(3), HS::get_applet_index_by_id(71)); // Pigeons
     }
 
-    void Resume() {
+    FLASHMEM void Resume() {
         SetBank(bank_num);
 
         if (preset_id < 0) {
-          LoadFromPreset(queued_preset < 0 ? 0 : queued_preset);
+          LoadFromPreset((queued_preset < 0 ? 0 : queued_preset) + AUDIO_MAGIC_OFFSET*2);
           queued_preset = -1;
         }
 
 
         for (auto& env : HS::env_) env.reset();
     }
-    void Suspend() {
+    FLASHMEM void Suspend() {
         if (preset_id >= 0) {
             if (HS::auto_save_enabled)
               StoreToPreset(preset_id);
@@ -88,7 +88,7 @@ public:
             //OnSendSysEx();
         }
     }
-    void SetBank(uint8_t id) {
+    FLASHMEM void SetBank(uint8_t id) {
       bank_filename[5] = '0' + char(id / 100);
       bank_filename[6] = '0' + char(id / 10 % 10);
       bank_filename[7] = '0' + char(id % 10);
@@ -181,7 +181,7 @@ public:
         VERSION_KEY = 0xFFFF // 65535
     };
 
-    void DeletePreset(int id) {
+    FLASHMEM void DeletePreset(int id) {
         uint16_t preset_key = id << 11;
         // non-global values are all 0-99 in the enum
         for (int i = 0; i < 100; ++i) {
@@ -192,8 +192,9 @@ public:
     }
 
     void StoreToPreset(int id);
-    void store_to_preset(int id) {
+    FLASHMEM void store_to_preset(int id) {
         preset_id = id;
+        audio_preset_id = id;
         // preset id is upper 5 bits - 32 presets per bank
         uint16_t preset_key = id << 11;
 
@@ -335,7 +336,7 @@ public:
     }
 
     void LoadFromPreset(int id);
-    void load_from_preset(int id) {
+    FLASHMEM void load_from_preset(int id) {
         preset_id = id;
         queued_preset = -1;
 
@@ -420,16 +421,20 @@ public:
 
         //LoadGlobals();
 
+        PokePopup(PRESET_POPUP, OC::Strings::capital_letters[id]);
+    }
+    FLASHMEM void load_audio(int id) {
+        audio_preset_id = id;
         audio_app.LoadPreset(id);
         PokePopup(PRESET_POPUP, OC::Strings::capital_letters[id]);
     }
-    void LoadGlobals() {
+    FLASHMEM void LoadGlobals() {
         // applet filtering
         PhzConfig::getValue(FILTERMASK1_KEY, HS::hidden_applets[0]);
         PhzConfig::getValue(FILTERMASK2_KEY, HS::hidden_applets[1]);
         uint64_t data = 0;
         if (PhzConfig::getValue(LAST_PRESET_KEY, data)) {
-          queued_preset = constrain(data, 0, QUAD_PRESET_COUNT - 1);
+          queued_preset = constrain(int(data), 0, QUAD_PRESET_COUNT - 1);
         }
 
         if (PhzConfig::getValue(MIDI_GLOBALS_KEY, data)) {
@@ -551,100 +556,22 @@ public:
         next_applet_index[h] = index;
     }
 
-    void SendMIDIThru(const MIDIMessage &msg, uint8_t exclude_mask) {
-      exclude_mask |= midi_thru_disable;
-
-      // MIDI monitor: log thru traffic as OUT (only if some port will send it)
-      if (msg.message != midi::Clock &&
-          (~exclude_mask & (mMaskUSBDev | mMaskUSBHost | mMaskUSBHost2 | mMaskSerial)))
-        MidiLog::Push(true, msg.message, msg.channel, msg.data1, msg.data2);
-
-      if (~exclude_mask & mMaskUSBDev) {
-        usbMIDI.send(msg.message, msg.data1, msg.data2, msg.channel, 0);
+    FLASHMEM void HandleMIDIMessage(const HS::MIDIMessage &msg) final {
+      for (int h = 0; h < APPLET_SLOTS; h++) {
+        active_applet[h]->OnMIDIMessage(msg);
       }
-      if (~exclude_mask & mMaskUSBHost) {
-        usbHostMIDI[0].send(msg.message, msg.data1, msg.data2, msg.channel);
-      }
-      if (~exclude_mask & mMaskUSBHost2) {
-        usbHostMIDI[1].send(msg.message, msg.data1, msg.data2, msg.channel);
-      }
-      if (~exclude_mask & mMaskSerial) {
-        MIDI1.send((midi::MidiType)msg.message, msg.data1, msg.data2, msg.channel);
-      }
+      audio_app.OnMIDIMessage(msg);
     }
 
-    template <typename T1>
-    void ProcessMIDI(T1 &device) {
-        HS::IOFrame &f = HS::frame;
-        int load_slot = -1;
-
-        uint8_t thrumask = 0;
-        // who needs types? we have pointers!
-        if ((void*)&device == (void*)&usbMIDI) thrumask = mMaskUSBDev;
-        if ((void*)&device == (void*)&usbHostMIDI[0]) thrumask = mMaskUSBHost;
-        if ((void*)&device == (void*)&usbHostMIDI[1]) thrumask = mMaskUSBHost2;
-        if ((void*)&device == (void*)&MIDI1) thrumask = mMaskSerial;
-        // Serial-to-Serial Thru still happens in the library, if enabled
-
-        const bool clkrx = ~midi_clkrx_disable & thrumask;
-        const bool msgrx = ~midi_msgrx_disable & thrumask;
-
-        while (timeout < 60 && device.read()) {
-          const MIDIMessage msg = {
-            device.getChannel(),
-            device.getType(),
-            device.getData1(),
-            device.getData2()
-          };
-
-          // MIDI monitor: log everything received except the floods (Clock,
-          // Active Sensing) and SysEx (reserved for the display transport).
-          if (msg.message != midi::Clock && msg.message != midi::ActiveSensing
-              && msg.message != midi::SystemExclusive)
-            MidiLog::Push(false, msg.message, msg.channel, msg.data1, msg.data2);
-
-          switch (msg.message) {
-            case midi::SystemExclusive:
-              QuadrantSysExHandler();
-              continue;
-
-            case midi::ProgramChange:
-              if (msg.channel == f.MIDIState.pc_channel || f.MIDIState.pc_channel == f.MIDIState.PC_OMNI) {
-                load_slot = msg.data1;
-              }
-              break;
-
-            case midi::Clock:
-            case midi::Start:
-            case midi::Stop:
-              if (clkrx) f.MIDIState.ProcessMIDIMsg(msg); // receive it
-                break;
-
-            default:
-              if (msgrx && (msg.message >> 4) != 0xF) f.MIDIState.ProcessMIDIMsg(msg); // receive it
-                break;
-          }
-
-          // send it along
-          SendMIDIThru(msg, thrumask);
-        }
-        if (load_slot >= 0 && load_slot < QUAD_PRESET_COUNT) {
-            QueuePresetLoad(load_slot);
-        }
-    }
-
-    void mainloop() {
-        timeout = 0;
-        // top-level MIDI-to-CV handling - alters frame outputs
-        ProcessMIDI(usbMIDI);
-        ProcessMIDI(usbHostMIDI[0]);
-        ProcessMIDI(usbHostMIDI[1]);
-        ProcessMIDI(MIDI1);
-#ifdef USB_GAMEPAD
-        ProcessGamepad(joystick);
-#endif
-    }
     void Controller() {
+        HS::MIDIMessage int_msg;
+        while (HS::frame.MIDIState.PopInternalMsg(int_msg)) {
+          for (int h = 0; h < APPLET_SLOTS; h++) {
+            active_applet[h]->OnMIDIMessage(int_msg);
+          }
+          audio_app.OnMIDIMessage(int_msg);
+        }
+
         // this might be triggered by the internal clock...
         if (jump_trig_.Clock() && !HS::clock_m.auto_reset) {
           JumpToNextPreset();
@@ -668,7 +595,15 @@ public:
         HemisphereApplet::ProcessCursors();
     }
 
-    void DrawFullScreen() const {
+    FLASHMEM void DrawFullScreen() const {
+      // applet UI view, fullscreen and parked
+      active_applet[zoom_slot]->BaseView(true, true);
+      // Applets 3 and 4 get inverted titles
+      if (zoom_slot > 1) gfxInvert(0 + (zoom_slot%2)*64, 0, 63, 10);
+      // a helpful arrow
+      gfxIcon(64 - 8*(zoom_slot & 1), 1, DOWN_ICON, true);
+    }
+    FLASHMEM void DrawAppletConfig() const {
       if (select_mode == zoom_slot) {
         showhide_cursor.Scroll(next_applet_index[zoom_slot] - showhide_cursor.cursor_pos());
         DrawAppletList(CursorBlink());
@@ -677,59 +612,72 @@ public:
         return;
       }
 
-      active_applet[zoom_slot]->BaseView(true, zoom_cursor < 0);
+      // applet UI view, fullscreen, not parked
+      active_applet[zoom_slot]->BaseView(true, false);
       // Applets 3 and 4 get inverted titles
       if (zoom_slot > 1) gfxInvert(0 + (zoom_slot%2)*64, 0, 63, 10);
 
+      const char* const zoomactions[] = {"Reset","Copy","Paste"};
+      const bool rightside = (zoom_slot & 1);
       // draw cursors for editing applet select and input maps
-      if (zoom_cursor < 0) {
-        gfxIcon(64 - 8*(zoom_slot & 1), 1, DOWN_ICON, true);
-      } else if (0 == zoom_cursor) {
-        if (select_mode != zoom_slot && CursorBlink())
-          gfxIcon(64 - 8*(zoom_slot & 1), 1, (zoom_slot & 1)? RIGHT_ICON : LEFT_ICON, true);
-      } else if (isEditing) {
-        const int x = 64*((zoom_cursor-1)%2);
-        const int y = 13 + 10*((zoom_cursor-1)/2);
-        gfxInvert(x, y, 19, 9);
-        gfxFrame(x, y, 19, 9, true);
+      switch (zoom_cursor) {
+        case ZOOM_PICK_APPLET:
+          if (CursorBlink())
+            gfxIcon(64 - 8*rightside, 1, rightside? RIGHT_ICON : LEFT_ICON, true);
+          break;
+        case ZOOM_RESET:
+        case ZOOM_COPY:
+        case ZOOM_PASTE:
+          gfxPrint(71 - 45*rightside, 1, zoomactions[zoom_cursor]);
+          if (CursorBlink())
+            gfxIcon(64 - 8*rightside, 1, rightside? LEFT_ICON : RIGHT_ICON, true);
+          break;
+        default:
+          if (isEditing) {
+            const int x = 64*((zoom_cursor-ZOOM_TRIG1)%2);
+            const int y = 13 + 10*((zoom_cursor-ZOOM_TRIG1)/2);
+            gfxInvert(x, y, 19, 9);
+            gfxFrame(x, y, 19, 9, true);
 
-        if (zoom_cursor <= 2) {
-          // trigmap & clock multiplier
-          const int io_chan = zoom_slot * 2 + zoom_cursor - 1;
-          const int mult = HS::clock_m.GetMultiply(io_chan);
+            if (zoom_cursor <= ZOOM_TRIG2) {
+              // trigmap & clock multiplier
+              const int io_chan = zoom_slot * 2 + zoom_cursor - ZOOM_TRIG1;
+              const int mult = HS::clock_m.GetMultiply(io_chan);
 
-          graphics.clearRect(x, y - 9, 36, 8);
-          graphics.drawBitmap8(x, y - 9, 8, RIGHT_ICON);
-          graphics.drawBitmap8(x + 8, y - 9, 8, CLOCK_ICON);
-          graphics.setPrintPos(x + 16, y - 9);
-          graphics.print((mult >= 0) ? "x" : "/");
-          graphics.print((mult >= 0) ? mult : 1 - mult);
-        }
-        if (zoom_cursor >= 5) {
-          gfxIcon(x + 18, y + 1, DOWN_ICON, true);
+              graphics.clearRect(x, y - 9, 36, 8);
+              graphics.drawBitmap8(x, y - 9, 8, RIGHT_ICON);
+              graphics.drawBitmap8(x + 8, y - 9, 8, CLOCK_ICON);
+              graphics.setPrintPos(x + 16, y - 9);
+              graphics.print((mult >= 0) ? "x" : "/");
+              graphics.print((mult >= 0) ? mult : 1 - mult);
+            }
+            if (zoom_cursor >= ZOOM_OUT1) {
+              gfxIcon(x + 18, y + 1, DOWN_ICON, true);
 
-          graphics.clearRect(0, y + 10, 127, 20);
-          gfxPrint(x, y+10, "Slew=");
-          gfxPrint(HS::frame.output_slew[zoom_slot*2 + zoom_cursor-5]);
-          gfxPrint("%");
+              graphics.clearRect(0, y + 10, 127, 20);
+              gfxPrint(x, y+10, "Slew=");
+              gfxPrint(HS::frame.output_slew[zoom_slot*2 + zoom_cursor-ZOOM_OUT1]);
+              gfxPrint("%");
 
-          const int att = Atten(HS::frame.output_atten[zoom_slot*2 + zoom_cursor-5]);
-          gfxPrint(x, y+20, "Lvl=");
-          if (att < 0) gfxPrint("-");
-          graphics.printf("%d.%d%%", abs(att) / 10, abs(att) % 10);
-        }
-      } else {
-        if (CursorBlink()) {
-          const int x = 18 + 64*((zoom_cursor-1)%2);
-          const int y = 14 + 10*((zoom_cursor-1)/2);
-          gfxIcon(x, y, LEFT_ICON, true);
-        }
+              const int att = Atten(HS::frame.output_atten[zoom_slot*2 + zoom_cursor-ZOOM_OUT1]);
+              gfxPrint(x, y+20, "Lvl=");
+              if (att < 0) gfxPrint("-");
+              graphics.printf("%d.%d%%", abs(att) / 10, abs(att) % 10);
+            }
+          } else {
+            if (CursorBlink()) {
+              const int x = 18 + 64*((zoom_cursor-ZOOM_TRIG1)%2);
+              const int y = 14 + 10*((zoom_cursor-ZOOM_TRIG1)/2);
+              gfxIcon(x, y, LEFT_ICON, true);
+            }
+          }
+          break;
       }
 
       gfxDisplayInputMapEditor();
     }
 
-    void DrawOverview() const {
+    FLASHMEM void DrawOverview() const {
       active_applet[0]->gfxHeader(0);
       active_applet[1]->gfxHeader(0);
       active_applet[2]->gfxHeader(54);
@@ -762,85 +710,127 @@ public:
       }
     }
 
-    void View() const {
-        bool draw_applets = true;
+    // Fullscreen of all 4 CV applets
+    FLASHMEM void RenderQuadApplets() const {
+      graphics.setScreen(0);
+      active_applet[0]->BaseView(true, true);
 
-        if (preset_cursor) {
-          DrawPresetSelector();
-          draw_applets = false;
-        }
-        else if (config_page > HIDE_CONFIG) {
-          switch(config_page) {
-          default:
-          case LOADSAVE_POPUP:
-            PokePopup(MENU_POPUP);
-            // but still draw the applets
-            break;
+      graphics.setScreen(1);
+      active_applet[1]->BaseView(true, true);
 
-          case CONFIG_SETTINGS:
-            DrawConfigMenu();
-            draw_applets = false;
-            break;
+      // Applets 3 and 4 get inverted titles
+      graphics.setScreen(2);
+      active_applet[2]->BaseView(true, true);
+      gfxInvert(0, 0, 63, 10);
 
-          case INPUT_SETTINGS:
-            DrawInputMappings();
-            draw_applets = false;
-            break;
+      graphics.setScreen(3);
+      active_applet[3]->BaseView(true, true);
+      gfxInvert(64, 0, 63, 10); // inverted titles
+    }
+    // Compact default views
+    FLASHMEM void RenderAll() const {
+      // Screen 0 - two visible applets
+      graphics.setScreen(0);
+      for (int h = 0; h < 2; h++) {
+        HEM_SIDE slot = HEM_SIDE(h + view_slot[h]*2);
+        active_applet[slot]->BaseView();
+        // Applets 3 and 4 get inverted titles
+        if (slot > 1) gfxInvert(0 + h*64, 0, 63, 10);
+      }
+      graphics.drawLine(63, 0, 63, 63, 2); // vertical separator
 
-          case QUANTIZER_SETTINGS:
-            DrawQuantizerConfig();
-            draw_applets = false;
-            break;
+      // Screen 1 - Overview
+      graphics.setScreen(1);
+      DrawOverview();
 
-          case MIDI_MAPS_PAGE:
-            DrawMidiMaps(config_cursor - MIDIMAP1);
-            draw_applets = false;
-            break;
+      // Screen 2 - MISC: Fullscreen, or Config menus
+      graphics.setScreen(2);
+      if (preset_cursor) {
+        DrawPresetSelector();
+      } else if (config_page > LOADSAVE_POPUP) {
+        DrawConfig();
+      } else if (view_state == APPLET_FULLSCREEN) {
+        DrawFullScreen();
+      } else if (view_state == APPLET_CONFIG) {
+        DrawAppletConfig();
+      } else
+        DrawConfig();
 
-          case MIDI_ROUTING_PAGE:
-            DrawMidiRouting(config_cursor - MIDI_THRU_SERIAL);
-            draw_applets = false;
-            break;
+      // Screen 3 - Audio view
+      // XXX: I kinda want this to fill 2 screens
+      graphics.setScreen(3);
+      audio_app.View();
+    }
 
-          case SHOWHIDE_APPLETS:
-            DrawAppletList();
-            draw_applets = false;
-            break;
+    // Config menus, or Preset picker or Overview
+    FLASHMEM void DrawConfig() const {
+      switch (config_page) {
+        case LOADSAVE_POPUP:
+          PokePopup(MENU_POPUP);
+          break;
+
+        case CONFIG_SETTINGS:
+          DrawConfigMenu();
+          break;
+
+        case INPUT_SETTINGS:
+          DrawInputMappings();
+          break;
+
+        case QUANTIZER_SETTINGS:
+          DrawQuantizerConfig();
+          break;
+
+        default:
+        case MIDI_MAPS_PAGE:
+          DrawMidiMaps(config_cursor - MIDIMAP1);
+          break;
+
+        case MIDI_ROUTING_PAGE:
+          DrawMidiRouting(config_cursor - MIDI_THRU_SERIAL);
+          break;
+
+        case SHOWHIDE_APPLETS:
+          DrawAppletList();
+          break;
+      }
+    }
+
+    FLASHMEM void View() const {
+        int screen = 0;
+        if (preset_cursor || config_page > LOADSAVE_POPUP) {
+          screen = 2;
+          RenderAll();
+        } else if (APPLET_FULLSCREEN == view_state) {
+          RenderQuadApplets();
+          screen = zoom_slot;
+        } else {
+          RenderAll();
+          switch (view_state) {
+            case AUDIO_SETUP:
+              screen = 3;
+              break;
+            case APPLET_CONFIG:
+              screen = 2;
+              break;
+            case OVERVIEW:
+              screen = 1;
+              break;
+            default:
+              screen = 0;
+              break;
           }
         }
+        display::frame_buffer.set_screen_view(screen);
+        graphics.setScreen(screen);
+
         if (HS::q_edit)
           PokePopup(QUANTIZER_POPUP);
         else if (HS::midi_edit)
           PokePopup(MIDI_POPUP);
 
-        if (draw_applets) {
-          if (view_state == AUDIO_SETUP) {
-            audio_app.View();
-
-            draw_applets = false;
-          }
-        }
-
-        if (draw_applets) {
-          if (view_state == APPLET_FULLSCREEN) {
-            DrawFullScreen();
-          } else if (view_state == OVERVIEW) {
-            DrawOverview();
-          } else {
-            // only two applets visible at a time
-            for (int h = 0; h < 2; h++)
-            {
-                HEM_SIDE slot = HEM_SIDE(h + view_slot[h]*2);
-                active_applet[slot]->BaseView();
-
-                // Applets 3 and 4 get inverted titles
-                if (slot > 1) gfxInvert(0 + h*64, 0, 63, 10);
-            }
-
-            // vertical separator
-            graphics.drawLine(63, 0, 63, 63, 2);
-          }
-        }
+        // --- Popups & Overlays
+        // draws on whatever screen we ended up on
 
         // Clock setup is an overlay
         if (clock_overlay) {
@@ -850,14 +840,51 @@ public:
         }
 
         // Overlay popup Load/Save menu last
+        // TODO: this is kinda cool but not that important or useful
         if (HS::popup_type == HS::MENU_POPUP &&
             HS::get_tick() - HS::popup_tick < HS::popup_duration) {
           HS::DrawMenuPopup(config_cursor);
         }
     }
 
+    void AppletRestart(HEM_SIDE slot) {
+      ForEachChannel(ch) {
+        const int chan = ch + slot * 2;
+        clock_m.SetMultiply(0, chan);
+        HS::trigmap[chan].SetGateInput(chan % 4);
+        HS::trigmap[chan].Reset(true);
+        HS::cvmap[chan].SetInput(chan);
+        HS::cvmap[chan].SetAtten(60);
+        HS::frame.output_slew[chan] = 0;
+        HS::frame.output_atten[chan] = 60;
+        HS::frame.clockoutskip[chan] = 0;
+        HS::frame.clockinskip[chan] = 0;
+      }
+      active_applet[slot]->Restart();
+      HS::PokePopup(HS::MESSAGE_POPUP, "Applet Reset!");
+    }
+    void AppletCopy(HEM_SIDE slot) {
+      copy_src = slot;
+      HS::PokePopup(HS::MESSAGE_POPUP, "Applet Copied!");
+    }
+    void AppletPaste(int slot) {
+      if (slot == copy_src || copy_src < 0 || copy_src > RIGHT2_HEMISPHERE) return;
+      SetApplet(HEM_SIDE(slot), active_applet_index[copy_src]);
+      active_applet[slot]->OnDataReceive(active_applet[copy_src]->OnDataRequest());
+      ForEachChannel(ch) {
+        const int dest = ch + slot * 2;
+        const int src = ch + copy_src * 2;
+        HS::frame.output_slew[dest] = HS::frame.output_slew[src];
+        HS::frame.output_atten[dest] = HS::frame.output_atten[src];
+        HS::frame.clockoutskip[dest] = HS::frame.clockoutskip[src];
+        HS::frame.clockinskip[dest] = HS::frame.clockinskip[src];
+      }
+      // TODO: input mappings? clock settings?
+      HS::PokePopup(HS::MESSAGE_POPUP, "Applet Pasted!");
+    }
+
     // always act-on-press for encoder
-    void DelegateEncoderPush(const UI::Event &event) {
+    FLASHMEM void DelegateEncoderPush(const UI::Event &event) {
         int h = (event.control == OC::CONTROL_BUTTON_L) ? LEFT_HEMISPHERE : RIGHT_HEMISPHERE;
         HEM_SIDE slot = HEM_SIDE(view_slot[h]*2 + h);
 
@@ -870,12 +897,24 @@ public:
           return;
         }
         if (view_state == APPLET_FULLSCREEN) {
+          active_applet[zoom_slot]->OnButtonPress();
+          return;
+        }
+        if (view_state == APPLET_CONFIG) {
           switch (zoom_cursor) {
-            case -1:
-              active_applet[zoom_slot]->OnButtonPress();
+            case ZOOM_RESET:
+              AppletRestart(zoom_slot);
+              ExitFullScreen();
               break;
-
-            case 0:
+            case ZOOM_COPY:
+              AppletCopy(zoom_slot);
+              ExitFullScreen();
+              break;
+            case ZOOM_PASTE:
+              AppletPaste(zoom_slot);
+              ExitFullScreen();
+              break;
+            case ZOOM_PICK_APPLET:
               if (zoom_slot == select_mode) {
                 SetApplet(zoom_slot, next_applet_index[zoom_slot]);
                 ExitFullScreen();
@@ -883,24 +922,24 @@ public:
                 select_mode = zoom_slot;
               break;
             //// 0=select; 1,2=trigmap; 3,4=cvmap; 5,6=outmode
-            case 3:
-            case 4:
+            case ZOOM_CV1:
+            case ZOOM_CV2:
               if (CheckEditInputMapPress(
                     zoom_cursor,
-                    IndexedInput(3, cvmap[zoom_slot*2]),
-                    IndexedInput(4, cvmap[zoom_slot*2+1])
+                    IndexedInput(ZOOM_CV1, cvmap[zoom_slot*2]),
+                    IndexedInput(ZOOM_CV2, cvmap[zoom_slot*2+1])
                   ))
                 break;
-            case 1:
-            case 2:
+            case ZOOM_TRIG1:
+            case ZOOM_TRIG2:
               if (h == RIGHT_HEMISPHERE && CheckEditInputMapPress(
                     zoom_cursor,
-                    IndexedInput(1, trigmap[zoom_slot*2]),
-                    IndexedInput(2, trigmap[zoom_slot*2+1])
+                    IndexedInput(ZOOM_TRIG1, trigmap[zoom_slot*2]),
+                    IndexedInput(ZOOM_TRIG2, trigmap[zoom_slot*2+1])
                   ))
                 break;
-            case 5:
-            case 6:
+            case ZOOM_OUT1:
+            case ZOOM_OUT2:
             default:
               isEditing = !isEditing;
               break;
@@ -979,7 +1018,7 @@ public:
         return false;
     }
 
-    void DelegateEncoderMovement(const UI::Event &event) {
+    FLASHMEM void DelegateEncoderMovement(const UI::Event &event) {
         const int increment = event.value;
         int h = (event.control == OC::CONTROL_ENCODER_L) ? LEFT_HEMISPHERE : RIGHT_HEMISPHERE;
         HEM_SIDE slot = HEM_SIDE(view_slot[h]*2 + h);
@@ -1015,49 +1054,48 @@ public:
         }
 
         if (view_state == APPLET_FULLSCREEN) {
+          active_applet[zoom_slot]->OnEncoderMove(increment);
+        } else if (view_state == APPLET_CONFIG) {
             if (select_mode == zoom_slot)
               ChangeApplet(zoom_slot, increment);
-            else if (h == LEFT_HEMISPHERE && !isEditing)
-              zoom_cursor = (event.value > 0)? 0 : -1;
-            else if (zoom_cursor < 0)
-              active_applet[zoom_slot]->OnEncoderMove(increment);
             else if (isEditing) { // enc changes value
               switch (zoom_cursor)
               {
-                case 1:
-                case 2:
+                case ZOOM_TRIG1:
+                case ZOOM_TRIG2:
                 {
-                  const int chan = zoom_slot*2 + zoom_cursor - 1;
+                  const int chan = zoom_slot*2 + zoom_cursor - ZOOM_TRIG1;
                   if (h == LEFT_HEMISPHERE) {
                     clock_m.SetMultiply(clock_m.GetMultiply(chan) + increment, chan);
                   } else if (!EditSelectedInputMap(increment))
                     HS::trigmap[chan].ChangeSource(increment);
                   break;
                 }
-                case 3:
-                case 4:
+                case ZOOM_CV1:
+                case ZOOM_CV2:
                   if (!EditSelectedInputMap(increment))
-                    HS::cvmap[zoom_slot*2 + zoom_cursor - 3].ChangeSource(increment);
+                    HS::cvmap[zoom_slot*2 + zoom_cursor - ZOOM_CV1].ChangeSource(increment);
                   break;
-                case 5:
-                case 6:
+                case ZOOM_OUT1:
+                case ZOOM_OUT2:
                   if (h == LEFT_HEMISPHERE)
-                    HS::frame.NudgeAtten(zoom_slot*2 + zoom_cursor - 5, increment);
+                    HS::frame.NudgeAtten(zoom_slot*2 + zoom_cursor - ZOOM_OUT1, increment);
                   else
-                    HS::frame.NudgeSlew(zoom_slot*2 + zoom_cursor - 5, increment);
+                    HS::frame.NudgeSlew(zoom_slot*2 + zoom_cursor - ZOOM_OUT1, increment);
                   break;
                 default:
                   isEditing = false;
                   break;
               }
             } else { // enc moves cursor
-              zoom_cursor = constrain(zoom_cursor + increment, 0, 6);
+              zoom_cursor = constrain(zoom_cursor + increment, 0, ZOOM_COUNT - 1);
               ResetCursor();
             }
         } else if (event.mask & (OC::CONTROL_BUTTON_X | OC::CONTROL_BUTTON_Y)) {
             // hold down X or Y to change applet with encoder
             ChangeApplet(slot, increment);
             SetApplet(slot, next_applet_index[slot]);
+            OC::ui.SetButtonIgnoreMask(event.mask);
         } else {
             active_applet[slot]->OnEncoderMove(increment);
         }
@@ -1081,7 +1119,7 @@ public:
     }
     void ShowPresetSelector() {
       config_cursor = LOAD_PRESET;
-      preset_cursor = preset_id + 1;
+      preset_cursor = (view_state == AUDIO_SETUP ? audio_preset_id : preset_id) + 1;
     }
 
     // this toggles the view on a given side
@@ -1090,6 +1128,7 @@ public:
       //h %= 2;
 
       view_slot[h] = 1 - view_slot[h];
+
       // also switch fullscreen to corresponding side/slot
       zoom_slot = HEM_SIDE(view_slot[h]*2 + h);
     }
@@ -1119,8 +1158,12 @@ public:
       ClearEditInputMap();
       select_mode = -1;
     }
-    void ToggleFullScreen() {
-      view_state = (view_state == APPLET_FULLSCREEN) ? APPLETS : APPLET_FULLSCREEN;
+    void SetAppletConfig(HEM_SIDE hemisphere) {
+      SwitchToSlot(hemisphere);
+      view_state = APPLET_CONFIG;
+      isEditing = false;
+      ClearEditInputMap();
+      select_mode = -1;
     }
 
 protected:
@@ -1133,6 +1176,7 @@ private:
     uint8_t bank_num = 0;
     int queued_preset = -1;
     int preset_cursor = 0;
+    int copy_src = -1;
     HemisphereApplet *active_applet[4]; // Pointers to actual applets
     int active_applet_index[4]; // Indexes to applets
                       // Left side: 0,2
@@ -1144,7 +1188,7 @@ private:
 
     int select_mode = -1;
     HEM_SIDE zoom_slot; // Which of the hemispheres (if any) is in fullscreen/help mode
-    int zoom_cursor; // 0=select; 1,2=trigmap; 3,4=cvmap; 5,6=outmode
+    int zoom_cursor; // QuadZoomCursor
     uint32_t click_tick; // Measure time between clicks for double-click
     int first_click; // The first button pushed of a double-click set, to see if the same one is pressed
 
@@ -1155,12 +1199,11 @@ private:
     uint16_t mask = 0;
     uint16_t last_mask = 0;
 
-    elapsedMicros timeout = 0;
-
     // State machine
     enum QuadrantsView {
       APPLETS,
       APPLET_FULLSCREEN,
+      APPLET_CONFIG,
       OVERVIEW,
       //CONFIG_MENU,
       //PRESET_PICKER,
@@ -1169,6 +1212,16 @@ private:
     };
     QuadrantsView view_state = APPLETS;
     bool clock_overlay = false;
+
+    enum QuadZoomCursor {
+      ZOOM_RESET, ZOOM_COPY, ZOOM_PASTE,
+      ZOOM_PICK_APPLET,
+      ZOOM_TRIG1, ZOOM_TRIG2,
+      ZOOM_CV1, ZOOM_CV2,
+      ZOOM_OUT1, ZOOM_OUT2,
+
+      ZOOM_COUNT
+    };
 
     enum QuadrantsConfigPage {
       HIDE_CONFIG,
@@ -1233,7 +1286,7 @@ private:
         MAX_CURSOR = MIDI_MSGTX_USBHOST2
     };
 
-    void Randomizer(bool audio = false) {
+    FLASHMEM void Randomizer(bool audio = false) {
       static uint8_t cycle = 0;
 
       if (audio) audio_app.ReInit();
@@ -1297,7 +1350,7 @@ private:
       ++cycle %= 6;
     }
 
-    void ConfigEncoderAction(int h, int dir) {
+    FLASHMEM void ConfigEncoderAction(int h, int dir) {
         if (!isEditing && !preset_cursor) {
           if (h == 0) { // change pages
             config_page += dir;
@@ -1387,7 +1440,7 @@ private:
             break;
         }
     }
-    void ConfigButtonPush(int h) {
+    FLASHMEM void ConfigButtonPush(int h) {
       static uint8_t old_bank_num = 0xff;
         if (preset_cursor) {
             // left enc toggles bank select
@@ -1411,13 +1464,14 @@ private:
                 StoreToPreset(preset_cursor - 1);
                 break;
               case LOAD_PRESET:
-                QueuePresetLoad(preset_cursor - 1);
+                QueuePresetLoad(preset_cursor - 1 + (view_state==AUDIO_SETUP)*AUDIO_MAGIC_OFFSET);
                 break;
             }
 
             preset_cursor = 0; // deactivate preset selection
             config_page = HIDE_CONFIG;
-            view_state = APPLETS;
+            if (view_state != AUDIO_SETUP || config_cursor != LOAD_PRESET)
+                view_state = APPLETS;
             isEditing = false;
             return;
         }
@@ -1439,7 +1493,7 @@ private:
           case DELETE_PRESET:
           case SAVE_PRESET:
           case LOAD_PRESET:
-            preset_cursor = preset_id + 1;
+            preset_cursor = (view_state == AUDIO_SETUP ? audio_preset_id : preset_id) + 1;
             break;
 
           case AUTO_SAVE:
@@ -1537,7 +1591,7 @@ private:
         }
     }
 
-    void DrawInputMappings() const {
+    FLASHMEM void DrawInputMappings() const {
         gfxHeader("<  Input Mapping    >");
         gfxIcon(25, 13, TR_ICON); gfxIcon(89, 13, TR_ICON);
         gfxIcon(25, 26, CV_ICON); gfxIcon(89, 26, CV_ICON);
@@ -1567,7 +1621,7 @@ private:
 
         gfxDisplayInputMapEditor();
     }
-    void DrawQuantizerConfig() const {
+    FLASHMEM void DrawQuantizerConfig() const {
         gfxHeader("<  Quantizer Setup  >");
 
         for (int ch=0; ch<4; ++ch) {
@@ -1616,7 +1670,7 @@ private:
         }
     }
 
-    void DrawConfigMenu() const {
+    FLASHMEM void DrawConfigMenu() const {
         // --- Config Selection
         gfxHeader("< General Settings  >");
         const int NUM_ROWS = TRIGMAP1 - TRIG_LENGTH; // lol weird
@@ -1651,16 +1705,26 @@ private:
       uint64_t data;
       return PhzConfig::getValue(id << 11 | APPLET_METADATA_KEY, data);
     }
-    HemisphereApplet* GetApplet(int id, size_t h) const {
-        uint64_t data = 0;
-        PhzConfig::getValue(id << 11 | APPLET_METADATA_KEY, data);
-        int idx = HS::get_applet_index_by_id( Unpack(data, PackLocation{h*8, 8}) );
-        return HS::get_applet(idx, HEM_SIDE(h));
+    const uint8_t* GetAppletIcon(int id, size_t h) const {
+      uint64_t data = 0;
+      PhzConfig::getValue(id << 11 | APPLET_METADATA_KEY, data);
+      int idx = HS::get_applet_index_by_id( Unpack(data, PackLocation{h*8, 8}) );
+      return HS::get_applet_icon(idx);
     }
-    void DrawPresetSelector() const {
+    const char* GetAppletName(int id, size_t h) const {
+      uint64_t data = 0;
+      PhzConfig::getValue(id << 11 | APPLET_METADATA_KEY, data);
+      int idx = HS::get_applet_index_by_id( Unpack(data, PackLocation{h*8, 8}) );
+      return HS::get_applet_name(idx);
+    }
+    FLASHMEM void DrawPresetSelector() const {
         const char * const hdrtxt[] = { "DEL!", "Load", "Save", "???" };
         gfxHeader(hdrtxt[config_cursor]);
-        gfxPrint(30, 1, "Preset: Bank# ");
+        if (config_cursor == 1)
+          gfxPrint(30, 1, view_state == AUDIO_SETUP ? "Audio:" : "CV:");
+        else
+          gfxPrint(30, 1, "Preset:");
+        gfxPrint(78, 1, "Bank# ");
         gfxPrint(bank_num);
         if (!SDcard_Ready) gfxInvert(78, 0, 30, 9);
 
@@ -1686,11 +1750,11 @@ private:
             if (!isValidPreset(i))
                 gfxPrint(18, y, "(empty)");
             else {
-                gfxIcon(18, y, GetApplet(i, LEFT_HEMISPHERE)->applet_icon());
-                gfxPrint(26, y, GetApplet(i, LEFT_HEMISPHERE)->applet_name());
+                gfxIcon(18, y, GetAppletIcon(i, LEFT_HEMISPHERE));
+                gfxPrint(26, y, GetAppletName(i, LEFT_HEMISPHERE));
                 gfxPrint(", ");
-                gfxPrint(GetApplet(i, RIGHT_HEMISPHERE)->applet_name());
-                gfxIcon(120, y, GetApplet(i, RIGHT_HEMISPHERE)->applet_icon(), true);
+                gfxPrint(GetAppletName(i, RIGHT_HEMISPHERE));
+                gfxIcon(120, y, GetAppletIcon(i, RIGHT_HEMISPHERE), true);
             }
 
             y += 10;
@@ -1698,16 +1762,12 @@ private:
     }
 };
 
-void QuadrantSysExHandler() {
-  // TODO
-}
-
 ////////////////////////////////////////////////////////////////////////////////
 //// O_C App Functions
 ////////////////////////////////////////////////////////////////////////////////
 
 // App stubs
-void AppQuadrants::Init() {
+FLASHMEM void AppQuadrants::Init() {
     BaseStart();
 }
 
@@ -1764,11 +1824,9 @@ FLASHMEM void AppQuadrants::HandleAppEvent(OC::AppEvent event) {
 }
 
 void AppQuadrants::Loop() {
-    mainloop();
     audio_app.mainloop();
 }
 
-FLASHMEM
 FLASHMEM void AppQuadrants::DrawMenu() const {
     View();
 }
@@ -1814,7 +1872,7 @@ void AppQuadrants::HandleButtonEvent(const UI::Event &event) {
         select_mode = -1;
         isEditing = false;
         ClearEditInputMap();
-        OC::ui.SetButtonIgnoreMask(); // ignore release and long-press
+        OC::ui.SetButtonIgnoreMask(event.mask); // ignore release and long-press
         return;
       }
 
@@ -1838,13 +1896,16 @@ void AppQuadrants::HandleButtonEvent(const UI::Event &event) {
     if (CheckButtonCombo(OC::CONTROL_BUTTON_A | OC::CONTROL_BUTTON_Y) ||
         CheckButtonCombo(OC::CONTROL_BUTTON_X | OC::CONTROL_BUTTON_B)) {
       view_state = OVERVIEW;
-      OC::ui.SetButtonIgnoreMask();
+      OC::ui.SetButtonIgnoreMask(event.mask);
       return;
     }
 
     switch (event.type) {
     case UI::EVENT_MISC:
-        if (event.control == UI::MISC_PRESET_LOAD) QueuePresetLoad(event.value);
+        if (event.control == UI::MISC_PRESET_LOAD) {
+          // external events like MIDI ProgChange load both CV and Audio
+          QueuePresetLoad(event.value + AUDIO_MAGIC_OFFSET*2);
+        }
         if (event.control == UI::MISC_PRESET_SAVE) StoreToPreset(event.value);
         break;
 
@@ -1862,7 +1923,7 @@ void AppQuadrants::HandleButtonEvent(const UI::Event &event) {
           select_mode = -1;
         }
 
-        OC::ui.SetButtonIgnoreMask();
+        OC::ui.SetButtonIgnoreMask(event.mask);
         break;
       }
       if (HS::midi_edit) {
@@ -1880,7 +1941,7 @@ void AppQuadrants::HandleButtonEvent(const UI::Event &event) {
           HS::popup_tick = 0;
           select_mode = -1;
         }
-        OC::ui.SetButtonIgnoreMask();
+        OC::ui.SetButtonIgnoreMask(event.mask);
         break;
       }
 
@@ -1903,20 +1964,20 @@ void AppQuadrants::HandleButtonEvent(const UI::Event &event) {
             select_mode = -1;
             isEditing = false;
             ClearEditInputMap();
-            OC::ui.SetButtonIgnoreMask(); // ignore release and long-press
+            OC::ui.SetButtonIgnoreMask(event.mask); // ignore release and long-press
           } else {
             const HEM_SIDE slot = ButtonToSlot(event);
             // cancel other view layers
             if (view_state != APPLETS && view_state != APPLET_FULLSCREEN
                 && view_state != OVERVIEW) {
               view_state = APPLETS;
-              OC::ui.SetButtonIgnoreMask();
+              OC::ui.SetButtonIgnoreMask(event.mask);
               break;
             }
             // A/B/X/Y buttons becomes aux button while editing a param
             if (SlotIsVisible(slot) && active_applet[slot]->EditMode()) {
               active_applet[slot]->AuxButton();
-              OC::ui.SetButtonIgnoreMask();
+              OC::ui.SetButtonIgnoreMask(event.mask);
               break;
             }
 
@@ -1924,19 +1985,19 @@ void AppQuadrants::HandleButtonEvent(const UI::Event &event) {
                 && (slot == first_click))
             {
                 // This is a double-click on one button.
-                SetFullScreen(slot);
+                SetAppletConfig(slot);
                 click_tick = 0;
-                OC::ui.SetButtonIgnoreMask(); // ignore button release
+                OC::ui.SetButtonIgnoreMask(event.mask); // ignore button release
                 return;
             }
 
             // -- Single click
             // If a help screen is already selected, and the button is for
             // the opposite one, go to the other help screen
-            if (view_state == APPLET_FULLSCREEN) {
-                if (zoom_slot != slot) SetFullScreen(slot);
-                else ExitFullScreen(); // Exit help screen if same button is clicked
-                OC::ui.SetButtonIgnoreMask(); // ignore release
+            if (view_state == APPLET_CONFIG) {
+                if (zoom_slot != slot) SetAppletConfig(slot);
+                else ExitFullScreen(); // Exit if same button is clicked
+                OC::ui.SetButtonIgnoreMask(event.mask); // ignore release
             }
             if (view_state == OVERVIEW) {
               // TODO: what do A/B/X/Y do in the Overview? modifiers?
@@ -1958,28 +2019,43 @@ void AppQuadrants::HandleButtonEvent(const UI::Event &event) {
           event.control == OC::CONTROL_BUTTON_Y)
       {
         HEM_SIDE slot = ButtonToSlot(event);
-        if (view_state == APPLET_FULLSCREEN && slot == zoom_slot)
+        if (slot == zoom_slot && (view_state == APPLET_FULLSCREEN || view_state == APPLET_CONFIG))
           view_state = APPLETS;
 
         if (view_state == OVERVIEW) {
           // jump to applet view on release
           SetFullScreen(slot);
-          zoom_cursor = -1; // applet UI, not config
         } else
           SwitchToSlot(slot);
       }
-      // fall thru here
+      // Z-button acts on release, either short or long
+      if (event.control == OC::CONTROL_BUTTON_Z) {
+        ToggleClockRun();
+      }
+      break;
     case UI::EVENT_BUTTON_LONG_RELEASE:
       // Z-button acts on release, either short or long
       if (event.control == OC::CONTROL_BUTTON_Z) {
         ToggleClockRun();
       }
 
+      // long-press corner button to enter applet full-screen
+      if (event.control == OC::CONTROL_BUTTON_A ||
+          event.control == OC::CONTROL_BUTTON_B ||
+          event.control == OC::CONTROL_BUTTON_X ||
+          event.control == OC::CONTROL_BUTTON_Y)
+      {
+        HEM_SIDE slot = ButtonToSlot(event);
+        if (view_state == APPLET_FULLSCREEN && slot == zoom_slot)
+          view_state = APPLETS;
+        else {
+          SetFullScreen(slot);
+        }
+      }
       // ignore all other button release events
       break;
 
     case UI::EVENT_BUTTON_LONG_PRESS:
-      if (event.control == OC::CONTROL_BUTTON_B) ToggleConfigMenu();
       if (event.control == OC::CONTROL_BUTTON_Z) {
         // TODO: show a menu when Z is held long enough
         // - encoder can change selected Z action
@@ -2002,6 +2078,18 @@ void AppQuadrants::StoreToPreset(int id) {
 }
 FLASHMEM
 void AppQuadrants::LoadFromPreset(int id) {
+  if (id >= AUDIO_MAGIC_OFFSET * 2 && id - AUDIO_MAGIC_OFFSET * 2 < QUAD_PRESET_COUNT) {
+    // load both
+    load_audio(id - AUDIO_MAGIC_OFFSET * 2);
+    load_from_preset(id - AUDIO_MAGIC_OFFSET * 2);
+    return;
+  }
+  if (id >= AUDIO_MAGIC_OFFSET && id - AUDIO_MAGIC_OFFSET < QUAD_PRESET_COUNT) {
+    // audio only
+    load_audio(id - AUDIO_MAGIC_OFFSET);
+    return;
+  }
   if (id < 0 || id >= QUAD_PRESET_COUNT) return;
+  // CV only
   load_from_preset(id);
 }

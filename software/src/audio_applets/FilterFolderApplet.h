@@ -1,8 +1,16 @@
-#include "../src/Audio/filter_variable2.h"
+#pragma once
 
-template <AudioChannels Channels>
-class FilterFolderApplet : public HemisphereAudioApplet {
+// F32-native: the wavefolder transfer curve, the SVF multimode filter, and
+// the mode mixer all run float32 inside the applet (no int16 quantization
+// between fold, filter, and mix); the chain still sees int16 via the
+// HemisphereAudioAppletF32 edge adapters.
 
+#include "../extern/f32/AudioMixer_F32.h"
+#include "../Audio/effect_wavefolder_F32.h"
+#include "../Audio/filter_variable2_F32.h"
+#include "../Audio/synth_dc_F32.h"
+
+class FilterFolderApplet : public HemisphereAudioAppletF32 {
 public:
   enum FiltFoldCursor {
     FOLD_AMT,
@@ -37,10 +45,10 @@ public:
   }
 
   void Start() {
-    for (int i = 0; i < Channels; i++) {
-      PatchCable(input, i, filtfolder[i].folder, 0);
+    for (int i = 0; i < Channels(); i++) {
+      PatchCableF32(InputF32(), i, filtfolder[i].folder, 0);
       filtfolder[i].Start(this);
-      PatchCable(filtfolder[i].mixer, 0, output, i);
+      PatchCableF32(filtfolder[i].mixer, 0, OutputF32(), i);
     }
   }
 
@@ -51,7 +59,7 @@ public:
     const int bias = tiltmode ? tiltbias + res_cv.InRescaled(LVL_MAX_DB)
                               : (djmode ? cv > 0 : 0);
 
-    for (int i = 0; i < Channels; i++) {
+    for (int i = 0; i < Channels(); i++) {
       if (filtfolder[i].modesel == FILT_DJ) {
         filtfolder[i].filter.frequency(PitchToRatio((cv<0)*8*ONE_OCTAVE + cv) * C0);
       } else
@@ -209,15 +217,8 @@ public:
     UnpackPackables(data[0], pitch, res, fold, amplevel, filtfolder[0].modesel);
     UnpackPackables(data[1], pitch_cv, res_cv, fold_cv, amp_cv);
     UnpackPackables(data[2], pitch_cv2);
-    if (Channels == STEREO)
+    if (Channels() == STEREO)
       filtfolder[1].modesel = filtfolder[0].modesel;
-  }
-
-  AudioStream* InputStream() override {
-    return &input;
-  }
-  AudioStream* OutputStream() override {
-    return &output;
   }
 
 protected:
@@ -237,10 +238,10 @@ private:
   int8_t tiltbias = 0; // dB
 
   struct FilterFolder {
-    AudioEffectWaveFolder folder;
-    AudioFilterStateVariable2 filter;
-    AudioSynthWaveformDc drive;
-    AudioMixer4 mixer;
+    AudioEffectWaveFolderF32 folder;
+    AudioFilterStateVariable2F32 filter;
+    AudioSynthWaveformDcF32 drive;
+    AudioMixer4_F32 mixer;
 
     FiltMode modesel = FILT_BYPASS;
 
@@ -258,23 +259,21 @@ private:
       }
     }
 
-    void Start(HemisphereAudioApplet* owner) {
-      owner->PatchCable(folder, 0, filter, 0);
-      owner->PatchCable(folder, 0, mixer, 0);
-      owner->PatchCable(filter, 0, mixer, 1);
-      owner->PatchCable(filter, 1, mixer, 2);
-      owner->PatchCable(filter, 2, mixer, 3);
-      owner->PatchCable(drive, 0, folder, 1);
+    void Start(HemisphereAudioAppletF32* owner) {
+      owner->PatchCableF32(folder, 0, filter, 0);
+      owner->PatchCableF32(folder, 0, mixer, 0);
+      owner->PatchCableF32(filter, 0, mixer, 1);
+      owner->PatchCableF32(filter, 1, mixer, 2);
+      owner->PatchCableF32(filter, 2, mixer, 3);
+      owner->PatchCableF32(drive, 0, folder, 1);
     }
   };
 
-  AudioPassthrough<Channels> input;
-  std::array<FilterFolder, Channels> filtfolder;
-  AudioPassthrough<Channels> output;
+  std::array<FilterFolder, STEREO> filtfolder;
 
   void ChangeMode(int dir) {
     uint8_t newmode = constrain(filtfolder[0].modesel + dir, 0, FILT_MODE_COUNT - 1);
-    for (int i = 0; i < Channels; i++) {
+    for (int i = 0; i < Channels(); i++) {
       filtfolder[i].modesel = FiltMode(newmode);
     }
   }

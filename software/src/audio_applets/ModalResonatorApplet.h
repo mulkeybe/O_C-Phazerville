@@ -1,6 +1,16 @@
 #pragma once
 
-#include "../Audio/AudioEffectModalResonator.h"
+// F32-native: the 12-mode Chamberlin SVF bank, excitation path, and wet/dry
+// mix run on float32 blocks (see AudioEffectModalResonatorF32.h), so the
+// high-Q ring tails decay smoothly below the int16 quantisation floor instead
+// of truncating — the resonator's decaying tails are exactly the signal int16
+// loses first. Control-rate coefficient math is verbatim from the int16
+// engine; the excitation scaling is bit-exact (powers of two). The chain
+// still sees int16 via the HemisphereAudioAppletF32 edge adapters. Params,
+// ranges, save data, and UI are unchanged.
+
+#include "../Audio/AudioEffectModalResonatorF32.h"
+#include "../Audio/AudioMixerF32.h"
 
 // ModalResonatorApplet — modal synthesis resonator bank
 //
@@ -23,20 +33,19 @@
 // AuxButton: fires a manual noise-burst strike (test without a patched exciter).
 // Trg input: assignable gate trigger (rising edge). Vel CV: scales strike velocity.
 
-template <AudioChannels Channels>
-class ModalResonatorApplet : public HemisphereAudioApplet {
+class ModalResonatorApplet : public HemisphereAudioAppletF32 {
 public:
     const char* applet_name() { return "ModalRes"; }
 
     // --- Lifecycle -----------------------------------------------------------
 
     void Start() override {
-        for (int ch = 0; ch < Channels; ch++)
-            channels[ch].Start(this, ch, input_stream, output_stream);
+        for (int ch = 0; ch < Channels(); ch++)
+            channels[ch].Start(this, ch, InputF32(), OutputF32());
     }
 
     void Unload() override {
-        for (auto& ch : channels) ch.Stop();
+        for (int ch = 0; ch < Channels(); ch++) channels[ch].Stop();
         AllowRestart();
     }
 
@@ -57,12 +66,11 @@ public:
         float dry_gain, wet_gain;
         EqualPowerFade(dry_gain, wet_gain, eff_mix);
 
-        // Rising edge on strike_input gate
-        bool cur_strike_gate = strike_input.Gate();
-        bool gate_strike = cur_strike_gate && !prev_strike_gate_;
-        prev_strike_gate_ = cur_strike_gate;
+        // Rising edge on strike_input
+        bool gate_strike = strike_input.Clock();
+        prev_strike_gate_ = strike_input.Gate(); // for display
 
-        for (int ch = 0; ch < Channels; ch++) {
+        for (int ch = 0; ch < Channels(); ch++) {
             channels[ch].resonator.updateCoeffs(
                 freq_hz, eff_structure, eff_bright, eff_damp, eff_pos);
             channels[ch].wet_dry_mixer.gain(ResonatorChannel::DRY_CH, dry_gain);
@@ -249,11 +257,6 @@ public:
     }
 #undef MODAL_PARAMS
 
-    // --- Audio routing -------------------------------------------------------
-
-    AudioStream* InputStream()  override { return &input_stream;  }
-    AudioStream* OutputStream() override { return &output_stream; }
-
 protected:
     void SetHelp() override {}
 
@@ -307,26 +310,22 @@ private:
         static const uint8_t DRY_CH = 0;
         static const uint8_t WET_CH = 1;
 
-        AudioEffectModalResonator resonator;
-        AudioMixer<2>             wet_dry_mixer;
+        AudioEffectModalResonatorF32 resonator;
+        AudioMixerF32<2>             wet_dry_mixer;
 
-        void Start(HemisphereAudioApplet* owner, int ch,
-                   AudioStream& input, AudioStream& output) {
+        void Start(HemisphereAudioAppletF32* owner, int ch,
+                   AudioStream_F32& input, AudioStream_F32& output) {
             resonator.Acquire();
-            owner->PatchCable(input,         ch, resonator,      0);
-            owner->PatchCable(input,         ch, wet_dry_mixer,  DRY_CH);
-            owner->PatchCable(resonator,      0, wet_dry_mixer,  WET_CH);
-            owner->PatchCable(wet_dry_mixer,  0, output,         ch);
+            owner->PatchCableF32(input,         ch, resonator,      0);
+            owner->PatchCableF32(input,         ch, wet_dry_mixer,  DRY_CH);
+            owner->PatchCableF32(resonator,      0, wet_dry_mixer,  WET_CH);
+            owner->PatchCableF32(wet_dry_mixer,  0, output,         ch);
         }
 
         void Stop() { resonator.Release(); }
-    } channels[Channels];
-
-    AudioPassthrough<Channels> input_stream;
-    AudioPassthrough<Channels> output_stream;
+    } channels[STEREO];
 };
 
-template <AudioChannels Channels>
-FLASHMEM void ModalResonatorApplet<Channels>::View() {
+FLASHMEM void ModalResonatorApplet::View() {
   MainView();
 }

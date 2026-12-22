@@ -103,6 +103,7 @@ public:
         if (play_trig.Clock()) {
           if (HS::clock_m.IsRunning()) {
             HS::clock_m.Stop();
+            frame.MIDIState.SendAllNotesOff();
           } else {
             HS::clock_m.Start();
           }
@@ -126,6 +127,7 @@ public:
         if (frame.MIDIState.stop_q) {
             frame.MIDIState.stop_q = 0;
             HS::clock_m.Stop();
+            frame.MIDIState.SendAllNotesOff();
             HS::clock_m.EnableMIDIOut();
             HS::PokePopup(HS::CLOCK_POPUP);
         }
@@ -143,16 +145,14 @@ public:
 
         // ------------ //
         if (HS::clock_m.IsRunning() && HS::clock_m.MIDITock()) {
-          OC::CORE::DeferTask([](){
-            if (~midi_clktx_disable & mMaskUSBDev)
-              usbMIDI.sendRealTime(usbMIDI.Clock);
-            if (~midi_clktx_disable & mMaskUSBHost)
-              usbHostMIDI[0].sendRealTime(usbMIDI.Clock);
-            if (~midi_clktx_disable & mMaskUSBHost2)
-              usbHostMIDI[1].sendRealTime(usbMIDI.Clock);
-            if (~midi_clktx_disable & mMaskSerial)
-              MIDI1.sendRealTime(midi::MidiType(usbMIDI.Clock));
-          });
+          if (~midi_clktx_disable & mMaskUSBDev)
+            usbMIDI.sendRealTime(usbMIDI.Clock);
+          if (~midi_clktx_disable & mMaskUSBHost)
+            usbHostMIDI[0].sendRealTime(usbMIDI.Clock);
+          if (~midi_clktx_disable & mMaskUSBHost2)
+            usbHostMIDI[1].sendRealTime(usbMIDI.Clock);
+          if (~midi_clktx_disable & mMaskSerial)
+            MIDI1.sendRealTime(midi::MidiType(usbMIDI.Clock));
         }
 
         // 8 internal clock flashers
@@ -411,6 +411,7 @@ private:
     void PlayStop() {
         if (HS::clock_m.IsRunning()) {
             HS::clock_m.Stop();
+            frame.MIDIState.SendAllNotesOff();
         } else {
             bool p = HS::clock_m.IsPaused();
             HS::clock_m.Start( !p ); // stop->pause->start

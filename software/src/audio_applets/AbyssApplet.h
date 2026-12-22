@@ -14,8 +14,7 @@
 
 #include "../Audio/effect_abyss.h"
 
-template <AudioChannels Channels>
-class AbyssApplet : public HemisphereAudioApplet {
+class AbyssApplet : public HemisphereAudioAppletF32 {
 public:
   const char* applet_name() {
     return "Abyss";
@@ -46,7 +45,7 @@ public:
     EqualPowerFade(dry_gain, wet_gain, mix01);
     reverb.setInputGain(send_mode ? wet_gain : 1.0f);
     ForEachChannel(ch) {
-      if (Channels == STEREO || ch == 0) {
+      if (Channels() == STEREO || ch == 0) {
         if (send_mode) {
           // wet & dry pass thru at unity; Mix sets how much goes into the tank.
           wetdry[ch].gain(WD_WET_CH, 1.0f);
@@ -93,13 +92,6 @@ public:
     UnpackPackables(data[0], BLACKHOLE_PARAMS);
     UnpackPackables(data[1], mix_cv, grav_cv, size_cv, mod_cv);
     UnpackPackables(data[2], pack<1>(send_mode));
-  }
-
-  AudioStream* InputStream() {
-    return &input_stream;
-  }
-  AudioStream* OutputStream() {
-    return &output_stream;
   }
 
 protected:
@@ -230,14 +222,11 @@ private:
   int16_t knob_accel = 0;
   elapsedMillis millis_since_turn;
 
-  AudioPassthrough<Channels> input_stream;
   AudioEffectAbyssReverb reverb;
-  AudioMixer<2> wetdry[Channels];
-  AudioPassthrough<Channels> output_stream;
+  AudioMixer<2> wetdry[STEREO];
 };
 
-template <AudioChannels Channels>
-FLASHMEM void AbyssApplet<Channels>::View() {
+FLASHMEM void AbyssApplet::View() {
   if (!alloc_ok) {
     gfxPrint(1, 15, "Out of RAM!!");
     return;
@@ -253,23 +242,25 @@ FLASHMEM void AbyssApplet<Channels>::View() {
   gfxDisplayInputMapEditor();
 }
 
-template <AudioChannels Channels>
-FLASHMEM void AbyssApplet<Channels>::Start() {
+FLASHMEM void AbyssApplet::Start() {
   alloc_ok = reverb.begin();
-  reverb.setMonoSum(Channels == MONO);
+  reverb.setMonoSum(Channels() == MONO);
   ForEachChannel(ch) {
-    if (Channels == STEREO || ch == 0) {
-      PatchCable(input_stream, ch, reverb, ch);
+    if (Channels() == STEREO || ch == 0) {
+      PatchCableF32(InputF32(), ch, InputStream(), ch); // converter
+
+      PatchCable(InputStream(), ch, reverb, ch);
       PatchCable(reverb, ch, wetdry[ch], WD_WET_CH);
-      PatchCable(input_stream, ch, wetdry[ch], WD_DRY_CH);
-      PatchCable(wetdry[ch], 0, output_stream, ch);
+      PatchCable(InputStream(), ch, wetdry[ch], WD_DRY_CH);
+      PatchCable(wetdry[ch], 0, OutputStream(), ch);
+
+      PatchCableF32(OutputStream(), ch, OutputF32(), ch); // converter
     }
   }
 }
 
 
-template <AudioChannels Channels>
-FLASHMEM void AbyssApplet<Channels>::OnEncoderMove(int direction) {
+FLASHMEM void AbyssApplet::OnEncoderMove(int direction) {
   if (!EditMode()) {
     MoveCursor(cursor, direction, CURSOR_LENGTH - 1);
     return;

@@ -1,9 +1,11 @@
-#include "../src/Audio/effect_dynamics.h"
+// F32-native: the gate/comp/limiter gain computer and the applied gain run on
+// float32 blocks (see effect_dynamics_F32.h); the chain still sees int16 via
+// the HemisphereAudioAppletF32 edge adapters.
 
-template <AudioChannels Channels>
-class DynamicsApplet : public HemisphereAudioApplet {
+#include "../Audio/effect_dynamics_F32.h"
+
+class DynamicsApplet : public HemisphereAudioAppletF32 {
 public:
-
   enum DynamicsCursor {
     //IN_GAIN,
     GATE_THRESH,
@@ -19,26 +21,26 @@ public:
   }
 
   void Start() {
-    for (int i = 0; i < Channels; i++) {
-      complimit[i] = GetComp();
+    for (int i = 0; i < Channels(); i++) {
+      complimit[i] = GetCompF32();
       if (!complimit[i]) return;
 
-      PatchCable(input, i, *complimit[i], 0);
-      PatchCable(*complimit[i], 0, output, i);
+      PatchCableF32(InputF32(), i, *complimit[i], 0);
+      PatchCableF32(*complimit[i], 0, OutputF32(), i);
     }
     alloc_ok = true;
     SetParams();
   }
 
   void Unload() {
-    for (auto& cl : complimit) ReleaseComp(cl);
+    for (auto& cl : complimit) ReleaseCompF32(cl);
     alloc_ok = false;
     AllowRestart();
   }
 
   void SetParams() {
     if (!alloc_ok) return;
-    for (int i = 0; i < Channels; i++) {
+    for (int i = 0; i < Channels(); i++) {
       complimit[i]->gate(gate_threshold * 1.0f);
       complimit[i]->compression(comp_threshold * 1.0f);
       complimit[i]->limit(limit_threshold * 1.0f);
@@ -51,7 +53,7 @@ public:
 
   void Controller() {
     if (!alloc_ok) return;
-    for (int i = 0; i < Channels; i++) {
+    for (int i = 0; i < Channels(); i++) {
       // TODO: connect modulated param values to stuff
     }
   }
@@ -136,13 +138,6 @@ public:
     SetParams();
   }
 
-  AudioStream* InputStream() override {
-    return &input;
-  }
-  AudioStream* OutputStream() override {
-    return &output;
-  }
-
 protected:
   void SetHelp() override {}
 
@@ -164,23 +159,19 @@ private:
   //void makeupGain(float gain = 0.0f)
   //void limit(float threshold = -3.0f, float attack = MIN_T, float release = MIN_T)
 
-  AudioPassthrough<Channels> input;
-  std::array<AudioEffectDynamics*, Channels> complimit;
-  AudioPassthrough<Channels> output;
+  std::array<AudioEffectDynamicsF32*, STEREO> complimit;
 };
 
-template <AudioChannels Channels>
-FLASHMEM void DynamicsApplet<Channels>::View() {
+FLASHMEM void DynamicsApplet::View() {
   MainView();
 }
 
-template <AudioChannels Channels>
-FLASHMEM void DynamicsApplet<Channels>::DrawFullScreen() {
+FLASHMEM void DynamicsApplet::DrawFullScreen() {
   if (!alloc_ok) return;
   graphics.drawLine(64 - gfx_offset, 26, 127 - gfx_offset, 26, 3);
 
-  const int bwidth = 10 / Channels;
-  for (int ch = 0; ch < Channels; ++ch) {
+  const int bwidth = 10 / Channels();
+  for (int ch = 0; ch < Channels(); ++ch) {
     const int x = 25 + ch*bwidth + (64 - gfx_offset);
     const int h = Proportion(int(complimit[ch]->get_total_gain()), 60, 30); // 60 dB == 30 px
     if (h > 0)

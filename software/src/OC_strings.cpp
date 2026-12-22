@@ -40,6 +40,16 @@ namespace OC {
 #else
   const char * const NAME = "Ornaments & Crimes";
 #endif
+  const char * const greetings[] = {
+    "Hello, person. Welcome to this place.",
+    "yo, dawg, welcome to the mall.",
+    "ALL YOUR BASE ARE BELONG TO US",
+    "Sup, nerd.",
+    "Pew! Pew-Pew!",
+    "I'm hungry.",
+    "psst... wanna know a secret?"
+  };
+  const uint8_t num_greetings = sizeof(greetings) / sizeof(greetings[0]);
 
   const char * const err_msg[] = { "(missing msg)",
     "LFS WRITE ERROR!",

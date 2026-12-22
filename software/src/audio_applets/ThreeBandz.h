@@ -6,11 +6,9 @@
 #include "../Audio/AudioPassthrough.h"
 
 // stereo only for now
-template <AudioChannels Channels>
-class ThreeBandzApplet : public HemisphereAudioApplet {
+class ThreeBandzApplet : public HemisphereAudioAppletF32 {
 public:
   static constexpr int BANDZ = 3;
-  //static constexpr int Channels = 2;
 
   enum ThreeBandCursor {
     //IN_GAIN,
@@ -41,24 +39,24 @@ public:
   }
 
   void Start() {
-    for (int ch = 0; ch < Channels; ++ch) {
+    for (int ch = 0; ch < Channels(); ++ch) {
       for (int b = 0; b < BANDZ; ++b) {
-        complimit[ch][b] = GetComp();
+        complimit[ch][b] = GetCompF32();
         if (!complimit[ch][b]) return;
 
-        PatchCable(*complimit[ch][b], 0, mixout[ch], b);
+        PatchCableF32(*complimit[ch][b], 0, mixout[ch], b);
         //mixout[ch].gain(b, 1.0f);
         mixout[ch].gain(b, (b==1)?-1.0f:1.0f); // invert mid band
       }
 
-      PatchCable(input, ch, filter[ch][0], 0); // low split
-      PatchCable(filter[ch][0], 2, filter[ch][1], 0); // hi split
+      PatchCableF32(InputF32(), ch, filter[ch][0], 0); // low split
+      PatchCableF32(filter[ch][0], 2, filter[ch][1], 0); // hi split
 
-      PatchCable(filter[ch][0], 0, *complimit[ch][0], 0); // low band
-      PatchCable(filter[ch][1], 0, *complimit[ch][1], 0); // mid band
-      PatchCable(filter[ch][1], 2, *complimit[ch][2], 0); // hi band
+      PatchCableF32(filter[ch][0], 0, *complimit[ch][0], 0); // low band
+      PatchCableF32(filter[ch][1], 0, *complimit[ch][1], 0); // mid band
+      PatchCableF32(filter[ch][1], 2, *complimit[ch][2], 0); // hi band
 
-      PatchCable(mixout[ch], 0, output, ch);
+      PatchCableF32(mixout[ch], 0, OutputF32(), ch);
 
       filter[ch][0].resonance(0.70f);
       filter[ch][1].resonance(0.70f);
@@ -68,9 +66,9 @@ public:
   }
 
   void Unload() {
-    for (int ch = 0; ch < Channels; ++ch) {
+    for (int ch = 0; ch < Channels(); ++ch) {
       for (int b = 0; b < BANDZ; ++b) {
-        ReleaseComp(complimit[ch][b]);
+        ReleaseCompF32(complimit[ch][b]);
       }
     }
     alloc_ok = false;
@@ -79,7 +77,7 @@ public:
 
   void SetParams() {
     if (!alloc_ok) return;
-    for (int ch = 0; ch < Channels; ++ch) {
+    for (int ch = 0; ch < Channels(); ++ch) {
       for (int i = 0; i < BANDZ; i++) {
         complimit[ch][i]->gate(gate_threshold[i] * 1.0f);
         complimit[ch][i]->compression(comp_threshold[i] * 1.0f);
@@ -239,13 +237,6 @@ public:
     SetParams();
   }
 
-  AudioStream* InputStream() override {
-    return &input;
-  }
-  AudioStream* OutputStream() override {
-    return &output;
-  }
-
 protected:
   void SetHelp() override {}
 
@@ -261,25 +252,21 @@ private:
 
   bool alloc_ok = false;
 
-  AudioPassthrough<Channels> input;
-  AudioFilterStateVariable2 filter[Channels][2];
-  AudioEffectDynamics* complimit[Channels][BANDZ];
-  std::array<AudioMixer<BANDZ>, Channels> mixout;
+  AudioFilterStateVariable2F32 filter[STEREO][2];
+  AudioEffectDynamicsF32* complimit[STEREO][BANDZ];
+  std::array<AudioMixerF32<BANDZ>, STEREO> mixout;
   // TODO: maybe a final limiter after the mix?
-  AudioPassthrough<Channels> output;
 };
 
-template <AudioChannels Channels>
-FLASHMEM void ThreeBandzApplet<Channels>::View() {
+FLASHMEM void ThreeBandzApplet::View() {
   MainView();
 }
 
-template <AudioChannels Channels>
-FLASHMEM void ThreeBandzApplet<Channels>::DrawFullScreen() {
+FLASHMEM void ThreeBandzApplet::DrawFullScreen() {
   if (!alloc_ok) return;
   graphics.drawLine(64 - gfx_offset, 26, 127 - gfx_offset, 26, 3);
-  const int bwidth = 10 / Channels;
-  for (int ch = 0; ch < Channels; ++ch) {
+  const int bwidth = 10 / Channels();
+  for (int ch = 0; ch < Channels(); ++ch) {
     for (int i = 0; i < BANDZ; i++) {
       const int x = 5 + i*20 + ch*bwidth + (64 - gfx_offset);
       const int h = Proportion(int(complimit[ch][i]->get_total_gain()), 60, 30); // 60 dB == 30 px

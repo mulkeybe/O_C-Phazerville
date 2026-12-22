@@ -29,6 +29,7 @@
 #include "src/UI/ui_events.h"
 #include "util/util_turing.h"
 #include "util/util_misc.h"
+#include "HSIOFrame.h"
 
 #ifdef OC_DEBUG_APPS
 # define APPS_SERIAL_PRINTLN(msg, ...) serial_printf(msg "\n", ##__VA_ARGS__)
@@ -43,11 +44,19 @@ void SaveAppData();
 
 static inline void save_app_data() { SaveAppData(); }
 
+struct AppData;
+void BuildAppData(AppData &data);
+void ApplyAppData(const AppData &data);
+void BuildGlobalSettingsValues();
+void RestoreGlobalSettingsFromConfig(uint8_t scala_loaded_mask = 0);
+// app-container index for an app id; falls back to the current app
+size_t ResolveAppIndexByID(uint16_t app_id);
+
 enum AppEvent {
   APP_EVENT_SUSPEND,
   APP_EVENT_RESUME,
   APP_EVENT_SCREENSAVER_ON,
-  APP_EVENT_SCREENSAVER_OFF
+  APP_EVENT_SCREENSAVER_OFF,
 };
 
 // The original "app" interface was built around structs filled with function
@@ -101,6 +110,8 @@ public:
   virtual void HandleEncoderEvent(const UI::Event &) = 0;
   virtual void GetIOConfig(IOConfig &) const = 0;
   virtual void DrawDebugInfo() const = 0;
+
+  virtual void HandleMIDIMessage(const HS::MIDIMessage &) { }
 
 private:
   const uint16_t id_;

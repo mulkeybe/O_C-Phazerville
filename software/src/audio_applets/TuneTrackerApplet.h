@@ -3,8 +3,7 @@
 #include "../HemisphereAudioApplet.h"
 #include "../src/Audio/SafeNoteFrequencyAnalyzer.h"
 
-template <AudioChannels Channels>
-class TuneTrackerApplet : public HemisphereAudioApplet {
+class TuneTrackerApplet : public HemisphereAudioAppletF32 {
 public:
   const char* applet_name() {
     return "TuneTrk";
@@ -12,10 +11,11 @@ public:
 
   void Start() override {
     // Connect input to pitch analyzer (assuming mono input for pitch tracking)
-    for (int i = 0; i < Channels; i++) {
+    for (int i = 0; i < Channels(); i++) {
         // using the passthru as our input
-        PatchCable(passthru, i, note_freqs[i], 0);
+        PatchCable(InputStream(), i, note_freqs[i], 0);
         note_freqs[i].begin(0.14, 7000); // initializes the pitch tracking algo. threshold 0.1-0.2 for optimal error rates
+        PatchCableF32(InputF32(), i, OutputF32(), i);
     }
   }
   void Unload() override {
@@ -24,7 +24,7 @@ public:
     //
     AudioNoInterrupts(); // ensure audio doesn't flow in while we are stopping YIN
     delay(5);
-    for (int i = 0; i < Channels; i++) {
+    for (int i = 0; i < Channels(); i++) {
       note_freqs[i].end(); // call this before so we can flush audio blocks. failure to do so results in leaks
     }
     AudioInterrupts();
@@ -113,20 +113,11 @@ public:
 
   void OnEncoderMove(int direction) override { }
 
-  AudioStream* InputStream() override {
-    return &passthru;
-  }
-  AudioStream* OutputStream() override {
-    return &passthru;
-  };
-
 protected:
   void SetHelp() override {}
 
 private:
-  AudioPassthrough<Channels> passthru;
-
-  std::array<SafeNoteFrequencyAnalyzer, Channels> note_freqs;
+  std::array<SafeNoteFrequencyAnalyzer, STEREO> note_freqs;
 
   float last_freq = 0.0f;
   bool freq_available = false;

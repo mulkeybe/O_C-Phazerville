@@ -45,6 +45,7 @@
 #include "util/util_debugpins.h"
 #include "VBiasManager.h"
 #include "HSMIDI.h"
+#include "HSIOFrame.h"
 
 #include "PhzConfig.h"
 
@@ -59,7 +60,7 @@ MIDIDevice_BigBuffer usbHostMIDI[2] {
 USBHIDParser hid1(thisUSB);
 JoystickController joystick(thisUSB);
 #endif
-MIDI_CREATE_INSTANCE(HardwareSerial, Serial8, MIDI1);
+MIDI_CREATE_CUSTOM_INSTANCE(HardwareSerial, Serial8, MIDI1, MyMidiSettings);
 #include "AudioIO.h"
 #include "usb_desc.h"
 #include "Wire.h"
@@ -93,11 +94,17 @@ void ScanI2C() {
 
   interrupts();
 }
+
+void handleUSBSysEx(const uint8_t *data, uint16_t size, bool last) {
+  // pass thru to TRS directly
+  Serial8.write(data, size);
+}
+
 #endif // ARDUINO_TEENSY41
 
 uint_fast8_t MENU_REDRAW = true;
 static OC::UiMode ui_mode = OC::UI_MODE_MENU;
-static OC::IOFrame io_frame;
+static DMAMEM OC::IOFrame io_frames[IO_BUFFER_SIZE];
 
 /*  ------------------------ UI timer ISR ---------------------------   */
 
@@ -106,6 +113,10 @@ IntervalTimer UI_timer;
 void FASTRUN UI_timer_ISR() {
   OC_DEBUG_PROFILE_SCOPE(OC::DEBUG::UI_cycles);
   OC::ui.Poll();
+
+  const size_t evq = OC::ui.get_queue_size();
+  OC::DEBUG::UI_queue_max = max(OC::DEBUG::UI_queue_max, evq);
+
   OC_DEBUG_RESET_CYCLES(OC::ui.ticks(), 2048, OC::DEBUG::UI_cycles);
 }
 
@@ -133,16 +144,52 @@ void FASTRUN CORE_timer_ISR() {
   // see OC_ADC.h for details; empirically (with current parameters), Scan_DMA() picks up new samples @ 5.55kHz
   OC::ADC::Scan_DMA();
 
-  // Pin changes are tracked in separate ISRs, so depending on prio it might
-  // need extra precautions. Note: This call is required to clear flags
-  DigitalInputs::Scan();
+  // cap it at half (64 ticks, 3.6ms)
+  const size_t qsize = CORE::get_queue_size();
+  if (qsize < IO_BUFFER_SIZE / 2) {
+    // Pin changes are tracked in separate ISRs, so depending on prio it might
+    // need extra precautions. Note: This call is required to clear flags
+    DigitalInputs::Scan();
 
-  ++CORE::ticks;
-  if (CORE::app_isr_enabled) {
-    OC::app_switcher.Process(&io_frame);
-  }
+    ++CORE::ticks;
+    if (CORE::app_isr_enabled) {
+      const uint32_t msk = IO_BUFFER_SIZE - 1; // same as modulo for pow2
+      const size_t l_frame = CORE::ticks & msk;
+
+      // -- load the current frame, +1 to the queue
+      OC::app_switcher.LoadFrame(&io_frames[l_frame]);
+
+      CORE::queue_max = max(CORE::queue_max, qsize + 1);
+      CONSTRAIN(CORE::queue_max, 1, IO_BUFFER_SIZE-2);
+
+      size_t s_frame = (CORE::ticks - CORE::queue_max - 1) & msk;
+      // we can catch back up to realtime if the frame outputs haven't changed
+      if (qsize + 1 < CORE::queue_max
+        && (io_frames[s_frame] == io_frames[(s_frame - 1) & msk])) {
+        static int throttle = 0;
+        if (++throttle > 16) {
+          throttle = 0;
+          --CORE::queue_max;
+          s_frame = (s_frame + 1) & msk;
+        }
+      }
+      // -- send the latest (changed) frame that has been processed
+      // Dynamic latency based on measured "high water mark" of the CORE event queue
+      // This is normally very low unless/until the Audio ISR takes more time.
+      // With audio block size = 128 samples, at 48kHz, this should max out at ~2.7ms
+      // or 45 CORE ticks before things fall apart.
+      OC::app_switcher.SendFrame(&io_frames[s_frame]);
+    }
+  } else // queue is full
+    ++DEBUG::core_queue_overflow;
 
   OC_DEBUG_RESET_CYCLES(OC::CORE::ticks, 16384, OC::DEBUG::ISR_cycles);
+}
+
+void OC::CORE::Process(const uint16_t tick) {
+  if (app_isr_enabled) {
+    OC::app_switcher.Process(&io_frames[tick & (IO_BUFFER_SIZE-1)]);
+  }
 }
 
 /*       ---------------------------------------------------------         */
@@ -175,7 +222,7 @@ FLASHMEM __attribute__((noinline)) void BootMenu(const bool show) {
     if (x_held) choice = 2;
     if (y_held) choice = 3;
     if (choice > -1) {
-      if (OC::calibration_data.bootchoice() != choice) {
+      if (OC::calibration_data.bootchoice() != (uint32_t)choice) {
         OC::calibration_data.set_bootchoice(choice);
         if (z_held) {
           save = true;
@@ -214,7 +261,9 @@ FLASHMEM __attribute__((noinline)) void BootMenu(const bool show) {
     graphics.print("(hold Z to set)");
     GRAPHICS_END_FRAME();
 
-    delay(10);
+    OC::CORE::FlushTasks();
+
+    delay(1);
   }
 
   if (save) {
@@ -368,7 +417,7 @@ FLASHMEM void setup() {
   OC::ui.configure_encoders(OC::calibration_data.encoder_config());
 
   SERIAL_PRINTLN("* CORE ISR @%luus", OC_CORE_TIMER_RATE);
-  io_frame.Reset();
+  for (auto &io_frame : io_frames) io_frame.Reset();
   CORE_timer.begin(CORE_timer_ISR, OC_CORE_TIMER_RATE);
   CORE_timer.priority(OC_CORE_TIMER_PRIO);
 
@@ -392,8 +441,13 @@ FLASHMEM void setup() {
 #if defined(ARDUINO_TEENSY41)
   // Standard MIDI I/O on Serial8, only for Teensy 4.1
   if (MIDI_Uses_Serial8) {
+    static uint8_t txbuf[512] = {0};
+    static uint8_t rxbuf[512] = {0};
+    Serial8.addMemoryForWrite(txbuf, sizeof(txbuf));
+    Serial8.addMemoryForRead(rxbuf, sizeof(rxbuf));
     Serial8.begin(31250);
     MIDI1.begin(MIDI_CHANNEL_OMNI);
+    usbMIDI.setHandleSysEx(handleUSBSysEx);
   }
   // USB Host support for 4.1 only
   thisUSB.begin();
@@ -451,24 +505,32 @@ FLASHMEM void setup() {
   vbias_m->SetState(VBiasManager::BI);
 #endif
 
-  // use default global config file in LFS
-  bool firstrun = !PhzConfig::load_config();
-#ifdef __IMXRT1062__
+  bool firstrun = false;
+  // load global config file. try SD first, fallback to LFS.
+  // success indicates it is not our first time
+  firstrun = !(PhzConfig::load_config(PhzConfig::CONFIG_FILENAME, SD) || PhzConfig::load_config());
   if (firstrun) {
     // GLOBALS.CFG missing/corrupt: try the boot-time backup before the
     // ConfirmReset flow gets a chance to threaten a factory wipe.
     if (PhzConfig::load_config(PhzConfig::BACKUP_FILENAME)) {
       Serial.println("CONFIG: GLOBALS.CFG bad; restored from GLOBALS.BAK");
-      PhzConfig::save_config();  // re-materialize the primary from memory
+      // re-materialize the primary from memory
+      if (SDcard_Ready) PhzConfig::save_config(PhzConfig::CONFIG_FILENAME, SD);
+      else PhzConfig::save_config();
       firstrun = false;
     }
   } else {
-    PhzConfig::backup_config();  // known-good primary: refresh the backup
+    // known-good primary: refresh the backup
+    if (SDcard_Ready) PhzConfig::backup_config(SD);
+    else PhzConfig::backup_config();
   }
-#endif
 
   // initialize apps
-  OC::app_switcher.Init(reset_settings || firstrun);
+  firstrun |= !OC::app_switcher.Init(reset_settings || firstrun);
+#if defined(ARDUINO_TEENSY41) && defined(AUDIO_INTERFACE)
+  // Force the audio output path into existence (lazy init).
+  OC::AudioIO::OutputStream();
+#endif
 
   // Welcome splash
   OC::ui.Splashscreen(firstrun, 1);
@@ -544,61 +606,112 @@ static void RemoteControl(int sel) {
   }
 }
 
+static size_t cap_idx = 0;
+
 FLASHMEM __attribute__((noinline))
 void SerialHandler() {
-  static size_t cap_idx = 0;
-  static elapsedMicros cap_send_time = 0;
   static bool unlocked = false;
 
   if (Serial && Serial.available() > 0) {
     bool capreq = !unlocked;
+    uint8_t capscreen = 0xff;
 
     if (unlocked) do {
       static uint32_t cmd = 0;
       char c = Serial.read();
       cmd = (cmd << 8) | c;
+      static uint8_t *cmd_bytes = (uint8_t*)&cmd;
 
-      // static uint8_t *cmd_bytes = (uint8_t*)&cmd;
-      // handle the top byte of a 4-byte command
-      // switch (cmd_bytes[0]) {
-      //   case 'O': // scope request
-      //     break;
-      //   default: break;
-      // }
-
-      // handle full 4-byte commands
+      // handle full 4-byte commands - more destructive commands go here
       switch (cmd) {
+        case FOURCCS("!weP"): // lock the door behind you if you want
+          unlocked = false;
+          continue;
         case FOURCCS("hey."):
-          Serial.println("Hello, person. Welcome to this place.");
+          Serial.println(OC::Strings::greetings[random(OC::Strings::num_greetings)]);
           continue;
         case FOURCCS("F*ck"):
           Serial.println("!! ERASING ALL FILES on LittleFS !!");
           watchdog_feed_during([] { PhzConfig::eraseFiles(); });
           break;
+        case FOURCCS("CLR!"):
+          Serial.println("Resetting Config File!!");
+          PhzConfig::clear_config();
+          PhzConfig::save_config();
         default:
           break;
       }
 
-      // immediate one-character handlers
+      // upper byte of 2-byte commands
+      switch (cmd_bytes[1]) {
+        case '~': // inject button/encoder events
+          RemoteControl(c);
+          continue;
+
+        case 'p': // preset load
+          OC::ui.Inject(UI::EVENT_MISC, UI::MISC_PRESET_LOAD, c - 33, 0);
+          continue;
+
+        // 'PPn' == preset save
+        case 'P':
+          if (cmd_bytes[2] == 'P') {
+            OC::ui.Inject(UI::EVENT_MISC, UI::MISC_PRESET_SAVE, c - 33, 0);
+            continue;
+          }
+
+        default: break;
+      }
+
+      // handle 2-byte commands - requests for framebuffers, preset dumps, and other large payloads
+      switch (cmd & 0xFFFF) {
+        // specific framebuffer capture requests
+        case TWOCCS("S0"):
+        case TWOCCS("S1"):
+        case TWOCCS("S2"):
+        case TWOCCS("S3"):
+          capscreen = c - '0';
+        case TWOCCS("SS"): // single view mode
+          capreq = true;
+          continue;
+
+        case TWOCCS("S?"): // which screen are we currently viewing?
+          Serial.printf("%u\n", display::frame_buffer.get_screen_view());
+          continue;
+
+        // TODO: full array of applet names, current config data, etc.
+      }
+
+      // immediate one-character handlers - lightweight status requests/commands
+      // XXX: take care to avoid overlap with longer commands...
+      // if it overlaps, just make it a 2 or 4-char cmd instead
       switch (c) {
+        case 'V': // Version
+#if defined(ARDUINO_TEENSY41)
+          Serial.println(OC::Strings::NAMES_VENDOR[OC::GetIDIndex()]);
+#else
+          Serial.println(OC::Strings::NAME);
+#endif
+          Serial.println(OC::Strings::RELEASE_NAME);
+          Serial.printf("%s %s\n", OC::Strings::VERSION, OC::Strings::BUILD_TAG);
+          break;
         case 'z':
           Serial.println("-=[ PEW PEW NERDS! ]=-");
           Serial.println("Secret Menu Options:");
           Serial.printf("'I' = Toggle App ISR [%s]\n", OC::CORE::app_isr_enabled ? "ON" : "OFF");
           Serial.printf("'D' = Toggle Display Redraw [%s]\n", OC::CORE::display_update_enabled ? "ON" : "OFF");
           Serial.printf("'L' = Toggle App Loop [%s]\n", OC::CORE::app_loop_enabled ? "ON" : "OFF");
-#if defined(__IMXRT1062__)
 #if defined(ARDUINO_TEENSY41)
           Serial.println("'N' = print Midi Log");
           Serial.println("'i' = scan all i2c addresses");
 #endif
           Serial.println("'l' = list all files in flash (LittleFS)");
           Serial.println("'s' = list all files on SD card");
-          Serial.println("'C' = clear/reset default Config file");
+          Serial.println("'CLR!' = clear/reset default Config file");
           Serial.println("'F*ck' = format/erase all LittleFS files");
           Serial.println("'?' = print contents of CRASH.LOG");
           Serial.println("'~' + [abxyzlr<^>v] = simulate button");
-#endif
+          Serial.println("'p', slot + 33 = Preset Load");
+          Serial.println("'P', slot + 33 = Preset Save");
           break;
 
         case 'I':
@@ -614,20 +727,15 @@ void SerialHandler() {
           Serial.printf("App Loop = %s\n", OC::CORE::app_loop_enabled ? "ON" : "OFF");
           break;
 
-#if defined(__IMXRT1062__)
-#if defined(ARDUINO_TEENSY41)
         case 'N':
           // MIDI monitor: dump the in/out event ring as one "N:..." line.
           MidiLog::PrintLog();
           break;
+#if defined(ARDUINO_TEENSY41)
         case 'i':
           ScanI2C();
           break;
 #endif
-        case 'C':
-          Serial.println("Resetting Config File!!");
-          PhzConfig::clear_config();
-          PhzConfig::save_config();
         case 'l':
           Serial.println(" -=- LittleFS -=- ");
           PhzConfig::listFiles();
@@ -650,34 +758,11 @@ void SerialHandler() {
             Serial.println("*** no CRASH.LOG found ***");
           break;
         }
-#endif
 
-        case '~': {
-          // Remote control: the next byte selects a button/encoder to inject.
-          uint32_t t0 = millis();
-          while (!Serial.available() && (millis() - t0) < 5) { /* await selector */ }
-          if (Serial.available()) RemoteControl(Serial.read());
-          break;
-        }
-
-        case 'p': // preset load
-        case 'P': // Preset Save
-        {
-          // next byte = slot + 33.
-          uint32_t t0 = millis();
-          while (!Serial.available() && (millis() - t0) < 5) { /* await slot */ }
-          if (Serial.available())
-            OC::ui.Inject(
-              UI::EVENT_MISC,
-              c == 'p' ? UI::MISC_PRESET_LOAD : UI::MISC_PRESET_SAVE,
-              Serial.read() - 33,
-              0
-            );
-
-          break;
-        }
-        default:
+        // main framebuffer capture request
+        case ' ':
           capreq = true;
+        default: // no wildcards
           break;
       }
     } while (Serial.available() > 0); // todo: yield after a limit
@@ -693,11 +778,15 @@ void SerialHandler() {
     };
 
     if (capreq) {
-      display::frame_buffer.capture_request();
+      display::frame_buffer.capture_request(capscreen);
       cap_idx = 0;
     }
   }
+} // SerialHandler
 
+FLASHMEM __attribute__((noinline))
+void CaptureHandler() {
+  static elapsedMicros cap_send_time = 0;
   // check for frame buffer to have capture data ready
   const uint8_t *capture_data = display::frame_buffer.captured();
   if (capture_data && cap_send_time > 950) {
@@ -711,6 +800,7 @@ void SerialHandler() {
       if (n < 16) Serial.print("0");
       Serial.print(n, HEX);
 
+      // 128x64 - 1 screenful, 1024 bytes
       if (++cap_idx >= display::frame_buffer.kFrameSize) {
         // we're done sending this one
         Serial.println();
@@ -722,7 +812,7 @@ void SerialHandler() {
     }
   }
 
-} // SerialHandler
+}
 
 void Redraw() {
   using namespace OC;
@@ -743,13 +833,122 @@ void Redraw() {
   GRAPHICS_END_FRAME();
 }
 
+namespace HS {
+//static elapsedMicros midi_timeout = 0;
+
+#if defined(ARDUINO_TEENSY41)
+void SendMIDIThru(const MIDIMessage &msg, uint8_t exclude_mask) {
+  exclude_mask |= midi_thru_disable;
+
+  if (msg.message == midi::SystemExclusive) {
+    // if (~exclude_mask & mMaskSerial)
+    //   MIDI1.sendSysEx(HS::frame.MIDIState.syxlen, HS::frame.MIDIState.syxdata, true);
+    if (~exclude_mask & mMaskUSBDev)
+      usbMIDI.sendSysEx(HS::frame.MIDIState.syxlen, HS::frame.MIDIState.syxdata, true);
+    return;
+  }
+
+  // MIDI monitor: log thru traffic as OUT (only if some port will send it)
+  if (msg.message != midi::Clock &&
+      (~exclude_mask & (mMaskUSBDev | mMaskUSBHost | mMaskUSBHost2 | mMaskSerial)))
+    MidiLog::Push(true, msg.message, msg.channel, msg.data1, msg.data2);
+
+  if (~exclude_mask & mMaskUSBDev) {
+    usbMIDI.send(msg.message, msg.data1, msg.data2, msg.channel, 0);
+  }
+  if (~exclude_mask & mMaskUSBHost) {
+    usbHostMIDI[0].send(msg.message, msg.data1, msg.data2, msg.channel);
+  }
+  if (~exclude_mask & mMaskUSBHost2) {
+    usbHostMIDI[1].send(msg.message, msg.data1, msg.data2, msg.channel);
+  }
+  if (~exclude_mask & mMaskSerial) {
+    MIDI1.send((midi::MidiType)msg.message, msg.data1, msg.data2, msg.channel);
+  }
+}
+#endif
+
+template <typename T1>
+void ProcessMIDI(T1 &device) {
+    HS::IOFrame &f = HS::frame;
+
+    uint8_t thrumask = 0;
+    // who needs types? we have pointers!
+    if ((void*)&device == (void*)&usbMIDI) thrumask = mMaskUSBDev;
+#if defined(ARDUINO_TEENSY41)
+    if ((void*)&device == (void*)&usbHostMIDI[0]) thrumask = mMaskUSBHost;
+    if ((void*)&device == (void*)&usbHostMIDI[1]) thrumask = mMaskUSBHost2;
+    if ((void*)&device == (void*)&MIDI1) thrumask = mMaskSerial;
+    // Serial-to-Serial Thru still happens in the library, if enabled
+#endif
+
+    const bool clkrx = ~midi_clkrx_disable & thrumask;
+    const bool msgrx = ~midi_msgrx_disable & thrumask;
+
+    while (device.read()) {
+      const MIDIMessage msg = {
+        device.getChannel(),
+        device.getType(),
+        device.getData1(),
+        device.getData2()
+      };
+
+      // MIDI monitor: log everything received except the floods (Clock,
+      // Active Sensing) and SysEx (reserved for the display transport).
+      if (msg.message != midi::Clock
+          && msg.message != midi::ActiveSensing
+          && msg.message != midi::SystemExclusive)
+        MidiLog::Push(false, msg.message, msg.channel, msg.data1, msg.data2);
+
+      switch (msg.message) {
+        case midi::SystemExclusive: {
+          f.MIDIState.syxlen = device.getSysExArrayLength();
+          // cache the data pointer
+          f.MIDIState.syxdata = device.getSysExArray();
+          // cache the data for apps to consume
+          // uint8_t* payload = device.getSysExArray();
+          // memcpy(f.MIDIState.syxdata, payload, f.MIDIState.syxlen);
+          continue; // don't send to Thru
+        }
+
+        case midi::ProgramChange:
+          if (msg.channel == f.MIDIState.pc_channel || f.MIDIState.pc_channel == f.MIDIState.PC_OMNI) {
+            OC::ui.Inject(UI::EVENT_MISC, UI::MISC_PRESET_LOAD, msg.data1, 0);
+          }
+          break;
+
+        case midi::Clock:
+        case midi::Start:
+        case midi::Continue:
+        case midi::Stop:
+        case midi::SongPosition:
+          if (clkrx) f.MIDIState.ProcessMIDIMsg(msg); // receive it
+            break;
+
+        default:
+          if (msgrx && (msg.message >> 4) != 0xF) f.MIDIState.ProcessMIDIMsg(msg); // receive it
+            break;
+      }
+
+#if defined(ARDUINO_TEENSY41)
+      // send it along
+      SendMIDIThru(msg, thrumask);
+#endif
+      OC::app_switcher.current_app()->HandleMIDIMessage(msg);
+    }
+}
+
+} // namespace HS
+
 /*  ---------    main loop  --------  */
 FLASHMEM __attribute__((noinline)) void loop() {
   using namespace OC;
+
+  CORE::FlushTasks();
+  CORE::queue_max = 0;
   CORE::app_isr_enabled = true;
   CORE::display_update_enabled = true;
   CORE::app_loop_enabled = true;
-  uint32_t menu_draw_count = 0;
   uint32_t last_redraw_time = 0;
 
   while (true) {
@@ -760,6 +959,14 @@ FLASHMEM __attribute__((noinline)) void loop() {
     thisUSB.Task();
 #endif
 
+    if (Serial) {
+      SerialHandler();
+      CaptureHandler();
+    }
+
+    // Take care of queued tasks from ISR - frequently!
+    OC::CORE::FlushTasks();
+
     // Refresh display
     if (MENU_REDRAW && CORE::display_update_enabled) {
       Redraw();
@@ -767,11 +974,32 @@ FLASHMEM __attribute__((noinline)) void loop() {
       last_redraw_time = ui.ticks();
     }
 
+    OC::CORE::FlushTasks();
+
     // Run current app
     if (CORE::app_loop_enabled)
       app_switcher.current_app()->DispatchLoop();
 
-    // Take care of queued tasks
+    // give frame cap another chance in here
+    if (Serial) {
+      CaptureHandler();
+    }
+
+    // -- Process MIDI
+    //HS::midi_timeout = 0;
+    // top-level MIDI-to-CV handling - alters frame outputs
+    HS::ProcessMIDI(usbMIDI);
+#if defined(ARDUINO_TEENSY41)
+    HS::ProcessMIDI(usbHostMIDI[0]);
+    HS::ProcessMIDI(usbHostMIDI[1]);
+    if (MIDI_Uses_Serial8) HS::ProcessMIDI(MIDI1);
+    thisUSB.Task();
+#ifdef USB_GAMEPAD
+    // gamepad is a lot like midi, too
+    ProcessGamepad(joystick);
+#endif
+#endif
+
     OC::CORE::FlushTasks();
 
     // UI events
@@ -803,8 +1031,6 @@ FLASHMEM __attribute__((noinline)) void loop() {
     // handle MTP Disk requests
     MTP.loop();
 #endif
-
-    if (Serial) SerialHandler();
 
   } // while true
 }

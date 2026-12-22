@@ -23,6 +23,7 @@
 // See https://www.pjrc.com/teensy/td_midi.html
 //
 // Adapted for T4.x and 8-channel hardware by djphazer
+// Further mods by auxren
 
 #pragma once
 
@@ -30,6 +31,7 @@
 #define CAPTAIN_SETUP_COUNT 4
 #endif
 static constexpr int MIDI_LOG_MAX_SIZE = 101;
+static const char * const CAPTAIN_SAVEFILE = "CAPTAIN.DAT";
 
 enum MIDI_IN_FUNCTION : uint8_t {
   // T32 only, deprecated
@@ -148,7 +150,7 @@ struct CaptainMIDILog {
     int16_t data1;
     int16_t data2;
 
-    void DrawAt(int y) {
+    void DrawAt(int y) const {
         if (message == 5) {
             int app_code = static_cast<char>(data1);
             if (app_code > 0) {
@@ -276,7 +278,7 @@ public:
             o.Unpack(setups[s].outports[i]);
             // clamp per port class: garbage functions crash the label lookup
             const uint8_t fn_count = (i >= HS::MIDIFrame::kCVOutPorts)
-                ? HS::TRFN_COUNT : HS::CVFN_COUNT;
+                ? (uint8_t)HS::TRFN_COUNT : (uint8_t)HS::CVFN_COUNT;
             if (o.function >= fn_count) o.function = 0;
             if (o.velocity_source() > ADC_CHANNEL_COUNT)
                 o.flags &= ~HS::MIDIOutSettings::VEL_SOURCE_MASK;
@@ -301,10 +303,11 @@ public:
           for (int i = 0; i < HS::MIDIFrame::kOutPorts; ++i)
             PhzConfig::setValue(OUTPUT_MAP_KEY + i + s*HS::MIDIFrame::kOutPorts, setups[s].outports[i]);
         }
-        PhzConfig::save_config("CAPTAIN.DAT");
+        if (SDcard_Ready) PhzConfig::save_config(CAPTAIN_SAVEFILE, SD);
+        else PhzConfig::save_config(CAPTAIN_SAVEFILE);
     }
     void Resume() {
-        PhzConfig::load_config("CAPTAIN.DAT");
+        PhzConfig::load_config(CAPTAIN_SAVEFILE, SD) || PhzConfig::load_config(CAPTAIN_SAVEFILE);
         uint64_t data = 0;
         PhzConfig::getValue(SETUP_KEY, data);
         active_setup = constrain((int)data, 0, kNumSetups - 1);
@@ -322,17 +325,7 @@ public:
     }
 
     void Controller() {
-        // Drain incoming MIDI traffic; cap per-tick work to bound ISR time
-        int budget = 4;
-        while (budget-- > 0 && poll_midi(usbMIDI)) {}
-#ifdef ARDUINO_TEENSY41
-        budget = 4;
-        while (budget-- > 0 && poll_midi(usbHostMIDI[0])) {}
-        budget = 4;
-        while (budget-- > 0 && poll_midi(usbHostMIDI[1])) {}
-        budget = 4;
-        while (budget-- > 0 && poll_midi(MIDI1)) {}
-#endif
+        ListenForSysEx();
 
         // Convert CV/trigger inputs to outgoing MIDI messages
         frame.MIDIState.ProcessOutputs(frame);
@@ -344,7 +337,6 @@ public:
             if (indicator_in[ch] > 0) --indicator_in[ch];
 
             MIDIMapping &map = frame.MIDIState.mapping[ch];
-
             Out(ch, map.ViewOut());
         }
     }
@@ -469,7 +461,7 @@ public:
         const int p = row - DAC_CHANNEL_COUNT;
         const bool is_trig = p >= HS::MIDIFrame::kCVOutPorts;
         HS::MIDIOutPort &o = frame.MIDIState.outports[p];
-        const int fn_count = is_trig ? HS::TRFN_COUNT : HS::CVFN_COUNT;
+        const int fn_count = is_trig ? (int)HS::TRFN_COUNT : (int)HS::CVFN_COUNT;
         const int max_vel_src = ADC_CHANNEL_COUNT < 7 ? ADC_CHANNEL_COUNT : 7;
         auto edit_vel_src = [&](int d) {
             int src = constrain(int(o.velocity_source()) + d, 0, max_vel_src);
@@ -981,7 +973,7 @@ public:
             const int p = (cls == CLS_TR) ? HS::MIDIFrame::kCVOutPorts + idx : idx;
             const int limit = (cls == CLS_TR) ? HS::MIDIFrame::kTrigOutPorts
                                               : HS::MIDIFrame::kCVOutPorts;
-            const int fn_count = (cls == CLS_TR) ? HS::TRFN_COUNT : HS::CVFN_COUNT;
+            const int fn_count = (cls == CLS_TR) ? (int)HS::TRFN_COUNT : (int)HS::CVFN_COUNT;
             if (idx >= limit || par >= kOutParamCount) return SYXERR_ADDR;
             HS::MIDIOutPort &o = M.outports[p];
             switch (par) {
@@ -1345,7 +1337,7 @@ private:
         }
     }
 
-    void DrawLogScreen() {
+    void DrawLogScreen() const {
         gfxHeader("IO Ch Type  Values");
         if (log_index) {
             for (int l = 0; l < 6; l++)
@@ -1366,7 +1358,7 @@ private:
         }
     }
 
-    void DrawCopyScreen() {
+    void DrawCopyScreen() const {
         gfxHeader("Copy");
 
         graphics.setPrintPos(8, 28);
@@ -1390,27 +1382,6 @@ private:
 
     int get_setup_number() const {
         return active_setup;
-    }
-
-    // CV/trigger -> MIDI conversion lives in HS::MIDIFrame::ProcessOutputs
-    // (HSIOFrame.cpp); the old per-app implementation is gone.
-    // read one message from the device; returns whether one was processed
-    template <typename T1>
-    bool poll_midi(T1 &device) {
-        if (!device.read()) return false;
-
-        uint8_t message = device.getType();
-        uint8_t channel = device.getChannel();
-        uint8_t data1 = device.getData1();
-        uint8_t data2 = device.getData2();
-
-        // Handle system exclusive dump for Setup data.
-        // Copy only — parsing runs from Loop() so the whole SysEx stack
-        // stays out of the ISR (and out of ITCM on Teensy 4).
-        if (message == HEM_MIDI_SYSEX) OnReceiveSysEx();
-
-        HS::frame.MIDIState.ProcessMIDIMsg({channel, message, data1, data2});
-        return true;
     }
 
     void UpdateLog(bool midi_in, int ch, uint8_t message, uint8_t channel, int16_t data1, int16_t data2) {

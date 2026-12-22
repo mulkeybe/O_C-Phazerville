@@ -11,9 +11,6 @@ ADC_CHANNEL ADC_CHANNEL_5=4, ADC_CHANNEL_6=5, ADC_CHANNEL_7=6, ADC_CHANNEL_8=7;
 
 namespace OC {
 
-#if defined(__MK20DX256__)
-/*static*/ ::ADC ADC::adc_;
-#endif
 /*static*/ ADC::CalibrationData *ADC::calibration_data_;
 /*static*/ uint32_t ADC::raw_[ADC_CHANNEL_COUNT];
 /*static*/ uint32_t ADC::smoothed_[ADC_CHANNEL_COUNT];
@@ -27,13 +24,6 @@ namespace OC {
 #endif
 
 
-#if defined(__MK20DX256__)
-constexpr uint16_t ADC::SCA_CHANNEL_ID[DMA_NUM_CH]; // ADCx_SCA register channel numbers
-DMAChannel* dma0 = new DMAChannel(false); // dma0 channel, fills adcbuffer_0
-DMAChannel* dma1 = new DMAChannel(false); // dma1 channel, updates ADC0_SC1A which holds the channel/pin IDs
-DMAMEM static volatile uint16_t __attribute__((aligned(DMA_BUF_SIZE+0))) adcbuffer_0[DMA_BUF_SIZE];
-
-#elif defined(__IMXRT1062__)
 #define ADC_SAMPLE_RATE 66000.0f
 #define ADC33131_SAMPLE_RATE 300000.0f // TODO: test various input capacitors vs channel crosstalk
 extern "C" void xbar_connect(unsigned int input, unsigned int output);
@@ -47,6 +37,7 @@ struct adc33131_frame_t {
 // sizeof(adc_buffer) must be multiple of 32 byte cache row size
 static const int adc_buffer_len = 32;
 static DMAMEM __attribute__((aligned(32))) adcframe_t adc_buffer[adc_buffer_len];
+static DMAMEM __attribute__((aligned(32))) adc33131_frame_t adc33131_buffer[adc_buffer_len];
 static PROGMEM const uint8_t adc2_pin_to_channel[] = {
         7,      // 0/A0  AD_B1_02
         8,      // 1/A1  AD_B1_03
@@ -93,7 +84,6 @@ static PROGMEM const uint8_t adc2_pin_to_channel[] = {
         10,     // 41/A17 AD_B1_05
 #endif
 };
-#endif // __IMXRT1062__
 
 
 FLASHMEM
@@ -119,41 +109,17 @@ FLASHMEM
 
   calibration_data_ = calibration_data;
 
-#if defined(__MK20DX256__)
-  adc_.setReference(ADC_REF_3V3);
-  adc_.setResolution(kAdcScanResolution);
-  adc_.setConversionSpeed(kAdcConversionSpeed);
-  adc_.setSamplingSpeed(kAdcSamplingSpeed);
-  adc_.setAveraging(kAdcScanAverages);
-
-  std::fill(raw_, raw_ + ADC_CHANNEL_COUNT, 0);
-  std::fill(smoothed_, smoothed_ + ADC_CHANNEL_COUNT, 0);
-  std::fill(adcbuffer_0, adcbuffer_0 + DMA_BUF_SIZE, 0);
-
-  adc_.enableDMA();
-#elif defined(__IMXRT1062__)
   // magic number to yield 0V reading on non-existent inputs
   // (copied from OC_calibration.cpp)
   static constexpr uint16_t _ADC_OFFSET = (uint16_t)((float)pow(2,OC::ADC::kAdcResolution)*0.6666667f); // ADC offset @2.2V
   std::fill(raw_, raw_ + ADC_CHANNEL_COUNT, _ADC_OFFSET << kAdcSmoothBits);
   std::fill(smoothed_, smoothed_ + ADC_CHANNEL_COUNT, _ADC_OFFSET << kAdcSmoothBits);
-#endif // __IMXRT1062__
 
 #ifdef OC_ADC_DEBUG_STATS
   for (auto &stats: channel_stats_)
     stats.Reset();
 #endif  
 }
-
-#if defined(__MK20DX256__) && defined(OC_ADC_ENABLE_DMA_INTERRUPT)
-/*static*/ void FASTRUN ADC::DMA_ISR() {
-
-  ADC::ready_ = true;
-  dma0->TCD->DADDR = &adcbuffer_0[0];
-  dma0->clearInterrupt();
-  /* restart DMA in ADC::Scan_DMA() */
-}
-#endif
 
 /*
  * 
@@ -162,48 +128,6 @@ FLASHMEM
  * somewhat like https://www.nxp.com/docs/en/application-note/AN4590.pdf but w/o the PDB.
  * 
 */
-
-#if defined(__MK20DX256__)
-void ADC::Init_DMA() {
-  
-  dma0->begin(true); // allocate the DMA channel 
-  dma0->TCD->SADDR = &ADC0_RA; 
-  dma0->TCD->SOFF = 0;
-  dma0->TCD->ATTR = 0x101;
-  dma0->TCD->NBYTES = 2;
-  dma0->TCD->SLAST = 0;
-  dma0->TCD->DADDR = &adcbuffer_0[0];
-  dma0->TCD->DOFF = 2; 
-  dma0->TCD->DLASTSGA = -(2 * DMA_BUF_SIZE);
-  dma0->TCD->BITER = DMA_BUF_SIZE;
-  dma0->TCD->CITER = DMA_BUF_SIZE; 
-  dma0->triggerAtHardwareEvent(DMAMUX_SOURCE_ADC0);
-  dma0->disableOnCompletion();
-#ifdef OC_ADC_ENABLE_DMA_INTERRUPT
-  dma0->interruptAtCompletion();
-  dma0->attachInterrupt(DMA_ISR);
-  ready_ = false;
-#endif
-
-  dma1->begin(true); // allocate the DMA channel 
-  dma1->TCD->SADDR = &ADC::SCA_CHANNEL_ID[0];
-  dma1->TCD->SOFF = 2; // source increment each transfer (n bytes)
-  dma1->TCD->ATTR = 0x101;
-  dma1->TCD->SLAST = - DMA_NUM_CH*2; // num ADC0 samples * 2
-  dma1->TCD->BITER = DMA_NUM_CH;
-  dma1->TCD->CITER = DMA_NUM_CH;
-  dma1->TCD->DADDR = &ADC0_SC1A;
-  dma1->TCD->DLASTSGA = 0;
-  dma1->TCD->NBYTES = 2;
-  dma1->TCD->DOFF = 0;
-  dma1->triggerAtTransfersOf(*dma0);
-  dma1->triggerAtCompletionOf(*dma0);
-
-  dma0->enable();
-  dma1->enable();
-}
-
-#elif defined(__IMXRT1062__)
 
 static void Init_Teensy4_builtin_ADC();
 #if defined(ARDUINO_TEENSY41)
@@ -343,18 +267,16 @@ static void Init_Teensy4_builtin_ADC() {
 #if defined(ARDUINO_TEENSY41)
 static void Init_Teensy41_ADC33131D_chip() {
   // configure a timer to trigger FlexIO
-  const int comp1 = ((float)F_BUS_ACTUAL) / (ADC33131_SAMPLE_RATE) / 2.0f + 0.5f;
+  const uint16_t comp1 = (uint16_t)(((float)F_BUS_ACTUAL) / (ADC33131_SAMPLE_RATE) / 2.0f + 0.5f) - 1;
   TMR4_ENBL &= ~(1<<3);
   TMR4_SCTRL3 = TMR_SCTRL_OEN | TMR_SCTRL_FORCE;
-  TMR4_CSCTRL3 = TMR_CSCTRL_CL1(1) | TMR_CSCTRL_TCF1EN;
+  TMR4_CSCTRL3 = TMR_CSCTRL_CL1(1);
   TMR4_CNTR3 = 0;
   TMR4_LOAD3 = 0;
   TMR4_COMP13 = comp1;
   TMR4_CMPLD13 = comp1;
   TMR4_CTRL3 = TMR_CTRL_CM(1) | TMR_CTRL_PCS(8) | TMR_CTRL_LENGTH | TMR_CTRL_OUTMODE(3);
-  TMR4_DMA3 = TMR_DMA_CMPLD1DE;
   TMR4_CNTR3 = 0;
-  TMR4_ENBL |= (1<<3);
 
   // connect the timer output the FlexIO2 EXT input 0
   CCM_CCGR2 |= CCM_CCGR2_XBAR1(CCM_CCGR_ON);
@@ -430,21 +352,21 @@ static void Init_Teensy41_ADC33131D_chip() {
     FLEXIO_SHIFTCTL_PINMODE_OUTPUT |
     FLEXIO_SHIFTCTL_TIMSEL(mux_timer) |
     FLEXIO_SHIFTCTL_PINSEL(a0_flexio_pin);
-  flexio->SHIFTBUF[a0_shifter] = 0xAAAAAAAA;
+  flexio->SHIFTBUF[a0_shifter] = 0x55555555;
   flexio->SHIFTCFG[a1_shifter] = 0;
   flexio->SHIFTCTL[a1_shifter] = FLEXIO_SHIFTCTL_MODE_TRANSMIT |
     FLEXIO_SHIFTCTL_SHIFT_ON_RISING_EDGE |
     FLEXIO_SHIFTCTL_PINMODE_OUTPUT |
     FLEXIO_SHIFTCTL_TIMSEL(mux_timer) |
     FLEXIO_SHIFTCTL_PINSEL(a1_flexio_pin);
-  flexio->SHIFTBUF[a1_shifter] = 0xCCCCCCCC;
+  flexio->SHIFTBUF[a1_shifter] = 0x66666666;
   flexio->SHIFTCFG[a2_shifter] = 0;
   flexio->SHIFTCTL[a2_shifter] = FLEXIO_SHIFTCTL_MODE_TRANSMIT |
     FLEXIO_SHIFTCTL_SHIFT_ON_RISING_EDGE |
     FLEXIO_SHIFTCTL_PINMODE_OUTPUT |
     FLEXIO_SHIFTCTL_TIMSEL(mux_timer) |
     FLEXIO_SHIFTCTL_PINSEL(a2_flexio_pin);
-  flexio->SHIFTBUF[a2_shifter] = 0xF0F0F0F0;
+  flexio->SHIFTBUF[a2_shifter] = 0x78787878;
   flexio->SHIFTCFG[data_shifter] = 0;
   flexio->SHIFTCTL[data_shifter] = FLEXIO_SHIFTCTL_MODE_RECEIVE |
     FLEXIO_SHIFTCTL_SHIFT_ON_FALLING_EDGE |
@@ -459,11 +381,11 @@ static void Init_Teensy41_ADC33131D_chip() {
   dma0.TCD->ATTR = DMA_TCD_ATTR_SSIZE(1) | DMA_TCD_ATTR_DSIZE(1);
   dma0.TCD->NBYTES_MLNO = DMA_TCD_NBYTES_MLOFFYES_NBYTES(2);
   dma0.TCD->SLAST = 0;
-  dma0.TCD->DADDR = adc_buffer;
+  dma0.TCD->DADDR = adc33131_buffer;
   dma0.TCD->DOFF = 2;
-  dma0.TCD->CITER_ELINKNO = sizeof(adc_buffer) / 2;
-  dma0.TCD->DLASTSGA = -sizeof(adc_buffer);
-  dma0.TCD->BITER_ELINKNO = sizeof(adc_buffer) / 2;
+  dma0.TCD->CITER_ELINKNO = sizeof(adc33131_buffer) / 2;
+  dma0.TCD->DLASTSGA = -sizeof(adc33131_buffer);
+  dma0.TCD->BITER_ELINKNO = sizeof(adc33131_buffer) / 2;
   dma0.TCD->CSR = 0;
   dma0.triggerAtHardwareEvent(DMAMUX_SOURCE_FLEXIO2_REQUEST0); // request # of data_shifter
   dma0.enable();
@@ -473,79 +395,13 @@ static void Init_Teensy41_ADC33131D_chip() {
   flexio->SHIFTERR = 0xFF;
   flexio->TIMSTAT = 0xFF;
   flexio->CTRL = FLEXIO_CTRL_FLEXEN;
+
+  // start that timer from earlier
+  TMR4_ENBL |= (1<<3);
 }
 #endif // ARDUINO_TEENSY41
 
-#endif // __IMXRT1062__
 
-
-#if defined(__MK20DX256__)
-/*static*/
-void ADC::Read(IOFrame *ioframe)
-{
-  if (dma0->complete()) {
-    // On Teensy 3.2, this runs every 180us (every 3rd call from 60us timer)
-    dma0->clearComplete();
-    dma0->TCD->DADDR = &adcbuffer_0[0];
-  }
-
-  for (int channel = 0; channel < ADC_CHANNEL_COUNT; ++channel) {
-    ioframe->cv.values[channel] = value(static_cast<ADC_CHANNEL>(channel));
-    ioframe->cv.pitch_values[channel] = value_to_pitch( ioframe->cv.values[channel] );
-  }
-} 
-
-/*static*/void FASTRUN ADC::Scan_DMA() {
-#ifdef OC_ADC_ENABLE_DMA_INTERRUPT
-  if (ADC::ready_)  {
-    ADC::ready_ = false;
-#else
-  if (dma0->complete()) {
-    dma0->clearComplete();
-#endif
-    dma0->TCD->DADDR = &adcbuffer_0[0];
-
-    // uhadd16 = Unsigned Halving Add 16
-    // The 4 (3?) LSB should all be zeroes anyway so this shouldn't affect the
-    // result, but this is half as many adds and word transfers by default.
-    const uint32_t *src = (uint32_t *)adcbuffer_0;
-    uint32_t sum01 = uhadd16(uhadd16(src[0], src[2]), uhadd16(src[4], src[6]));
-    uint32_t sum23 = uhadd16(uhadd16(src[1], src[3]), uhadd16(src[5], src[7]));
-
-    update<ADC_CHANNEL_1>(sum01 & 0xffff);
-    update<ADC_CHANNEL_2>(sum01 >> 16);
-    update<ADC_CHANNEL_3>(sum23 & 0xffff);
-    update<ADC_CHANNEL_4>(sum23 >> 16);
-
-#if 0
-    /* 
-     *  collect  results from adcbuffer_0; as things are, there's DMA_BUF_SIZE = 16 samples in the buffer. 
-    */
-    uint32_t value;
-   
-    value = (adcbuffer_0[0] + adcbuffer_0[4] + adcbuffer_0[8] + adcbuffer_0[12]) >> 2; // / 4 = DMA_BUF_SIZE / DMA_NUM_CH
-    update<ADC_CHANNEL_1>(value); 
-
-    value = (adcbuffer_0[1] + adcbuffer_0[5] + adcbuffer_0[9] + adcbuffer_0[13]) >> 2;
-    update<ADC_CHANNEL_2>(value); 
-
-    value = (adcbuffer_0[2] + adcbuffer_0[6] + adcbuffer_0[10] + adcbuffer_0[14]) >> 2;
-    update<ADC_CHANNEL_3>(value); 
-
-    value = (adcbuffer_0[3] + adcbuffer_0[7] + adcbuffer_0[11] + adcbuffer_0[15]) >> 2;
-    update<ADC_CHANNEL_4>(value); 
-#endif
-
-    /* restart */
-    dma0->enable();
-
-#ifdef OC_ADC_DEBUG_STATS
-    ++stats_ticks_;
-#endif
-  }
-}
-
-#elif defined(__IMXRT1062__)
 /*static*/void FASTRUN ADC::Scan_DMA() {
   static int ratelimit = 0;
   if (++ratelimit < 3) return; // emulate update 180us update rate of Teensy 3.2
@@ -554,7 +410,7 @@ void ADC::Read(IOFrame *ioframe)
   static int old_idx = 0;
   // find the most recently DMA-stored ADC data frame
   const adcframe_t *p = (adcframe_t *)dma0.TCD->DADDR;
-  arm_dcache_delete(adc_buffer, sizeof(adc_buffer));
+  arm_dcache_delete(adc33131_buffer, sizeof(adc33131_buffer));
   //asm("dsb");
 
   #if defined(ARDUINO_TEENSY41)
@@ -562,14 +418,14 @@ void ADC::Read(IOFrame *ioframe)
     // FlexIO DMA separately deposits each 16 bit reading into memory, so we
     // first need to figure out how many full 8 reading frames we have (if any).
     static uint32_t old_poffset = 0;
-    uint32_t poffset = ((uint32_t)p - (uint32_t)adc_buffer) & 0xFFF0;
-    size_t count = ((poffset - old_poffset) % sizeof(adc_buffer)) / sizeof(adc33131_frame_t);
+    uint32_t poffset = ((uint32_t)p - (uint32_t)adc33131_buffer) & 0xFFF0;
+    size_t count = ((poffset - old_poffset) % sizeof(adc33131_buffer)) / sizeof(adc33131_frame_t);
     if (count > 0) {
       // if we got any full ADC33131D frames, average them together and update
       int32_t sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
       for (size_t i=0; i < count; i++) {
-        const adc33131_frame_t *data = (adc33131_frame_t *)((uint32_t)adc_buffer +
-          (poffset + i * sizeof(adc33131_frame_t)) % sizeof(adc_buffer));
+        const adc33131_frame_t *data = (adc33131_frame_t *)((uint32_t)adc33131_buffer +
+          (old_poffset + i * sizeof(adc33131_frame_t)) % sizeof(adc33131_buffer));
         sum[0] += data->in[0];
         sum[1] += data->in[1];
         sum[2] += data->in[2];
@@ -600,7 +456,7 @@ void ADC::Read(IOFrame *ioframe)
       update(1, sum[5] * mult / count);
       update(2, sum[6] * mult / count);
       update(3, sum[7] * mult / count);
-      old_poffset = (old_poffset + count * sizeof(adc33131_frame_t)) % sizeof(adc_buffer);
+      old_poffset = (old_poffset + count * sizeof(adc33131_frame_t)) % sizeof(adc33131_buffer);
     }
     return;
   }
@@ -612,7 +468,7 @@ void ADC::Read(IOFrame *ioframe)
   if (count < 0) count += adc_buffer_len;
   if (count) {
     for (int i=0; i < count ; i++) {
-      const adcframe_t *data = &adc_buffer[(idx + i) % adc_buffer_len];
+      const adcframe_t *data = &adc_buffer[(old_idx + i) % adc_buffer_len];
       sum[0] += data->adc[0];
       sum[1] += data->adc[1];
       sum[2] += data->adc[2];
@@ -667,9 +523,6 @@ float ADC::Read_ID_Voltage() {
 #else // Teensy 4.0
 float ADC::Read_ID_Voltage() { return 0; }
 #endif
-
-
-#endif // __IMXRT1062__
 
 
 /*static*/ void ADC::CalibratePitch(int32_t c2, int32_t c4) {

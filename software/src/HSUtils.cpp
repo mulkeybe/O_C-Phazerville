@@ -27,6 +27,7 @@ namespace HS {
   const char* error_text = nullptr;
 
   int preset_id = -1;
+  int audio_preset_id = -1;
 
   int q_edit = 0; // edit cursor for quantizer popup, 0 = not editing
   uint8_t qview = 0; // which quantizer's setting is shown in popup
@@ -119,7 +120,7 @@ namespace HS {
       trigmap[i].SetGateInput(i % 4);
       trigmap[i].Reset(true);
       cvmap[i].SetInput(i);
-      cvmap[i].attenuversion = 60;
+      cvmap[i].SetAtten(60);
       frame.output_slew[i] = 0;
       frame.output_atten[i] = 60;
       frame.clockoutskip[i] = 0;
@@ -605,6 +606,7 @@ namespace HS {
     PokePopup(CLOCK_POPUP);
   }
 
+#ifndef NO_HEMISPHERE
   bool applet_is_hidden(const int& index);
   const char * get_applet_name(const int index);
   const uint8_t * get_applet_icon(const int index);
@@ -629,6 +631,7 @@ namespace HS {
       }
     }
   }
+#endif
 } // namespace HS
 
 //////////////// Hemisphere-like graphics methods for easy porting

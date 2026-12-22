@@ -18,7 +18,9 @@ template <size_t frame_size, size_t frames>
 class FrameBuffer {
 public:
 
-  static const size_t kFrameSize = frame_size;
+  static constexpr size_t kFrameSize = frame_size;
+  static constexpr size_t kPageSize = frame_size / 8;
+  static constexpr size_t kNumScreens = 4; // pow2
 
   FrameBuffer() { }
 
@@ -40,7 +42,7 @@ public:
 
   // @return readable frame (assumes one exists)
   const uint8_t *readable_frame() const {
-    return frame_memory_[read_ptr_ % frames];
+    return frame_memory_[read_ptr_ % frames] + page_ * kPageSize;
   }
 
   // @return next writeable frame (assumes one exists)
@@ -54,15 +56,19 @@ public:
 
   void written() {
     if (capture_on_next_write) {
-      capture_on_next_write = false;
-      memcpy(capture_memory_, frame_memory_[write_ptr_ % frames], kFrameSize);
+      memcpy(capture_memory_,
+        frame_memory_[write_ptr_ % frames] + (capture_on_next_write - 1) * kFrameSize,
+        kFrameSize
+      );
+      capture_on_next_write = 0;
       capture_is_valid = true;
     }
     ++write_ptr_;
   }
 
-  void capture_request() {
-    capture_on_next_write = true;
+  void capture_request(uint8_t screen = 0) {
+    if (screen == 0xff) screen = page_ / 8;
+    capture_on_next_write = (screen & (kNumScreens - 1)) + 1;
   }
   const uint8_t * captured() {
     return (capture_is_valid) ? capture_memory_ : NULL;
@@ -71,13 +77,27 @@ public:
     capture_is_valid = false;
   }
 
+  // select viewport offset within framebuffer
+  void set_screen_view(size_t s) {
+    page_ = 8 * (s & (kNumScreens - 1));
+  }
+  const uint8_t get_screen_view() const {
+    return page_ / 8;
+  }
+  // I think this offers 8px row offsets...
+  void set_page_view(size_t p) {
+    CONSTRAIN(p, 0, (kNumScreens - 1) * 8);
+    page_ = p;
+  }
+
 private:
-  uint8_t frame_memory_[frames][kFrameSize]  __attribute__ ((aligned (4)));
+  uint8_t frame_memory_[frames][kFrameSize * kNumScreens]  __attribute__ ((aligned (4)));
   uint8_t capture_memory_[kFrameSize] __attribute__ ((aligned (4)));
 
   volatile size_t write_ptr_;
   volatile size_t read_ptr_;
-  volatile bool capture_on_next_write;
+  volatile uint8_t page_;
+  volatile uint8_t capture_on_next_write; // value is which screen
   volatile bool capture_is_valid;
 
   DISALLOW_COPY_AND_ASSIGN(FrameBuffer);

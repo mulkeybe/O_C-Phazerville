@@ -1,6 +1,11 @@
 #pragma once
 
-#include "../Audio/AudioEffectGlitch.h"
+// F32-native: the capture buffer, held slices, micro-fades, and wet/dry mix
+// stay float32 inside the applet (see AudioEffectGlitchF32.h); the chain still
+// sees int16 via the HemisphereAudioAppletF32 edge adapters.
+
+#include "../extern/f32/AudioMixer_F32.h"
+#include "../Audio/AudioEffectGlitchF32.h"
 
 extern "C" uint8_t external_psram_size;
 
@@ -29,14 +34,13 @@ extern "C" uint8_t external_psram_size;
 //   MIX        — wet/dry balance 0–100%, CV-modulatable
 //
 // AuxButton latches manual hold without a patched gate.
-template <AudioChannels Channels>
-class GlitchApplet : public HemisphereAudioApplet {
+class GlitchApplet : public HemisphereAudioAppletF32 {
 public:
     const char* applet_name() { return "Glitch"; }
 
     void Start() override {
-        for (int ch = 0; ch < Channels; ch++) {
-            channels[ch].Start(this, ch, input_stream, output_stream);
+        for (int ch = 0; ch < Channels(); ch++) {
+            channels[ch].Start(this, ch);
         }
         clock_source.SetClockSource(0); // default to CL1
     }
@@ -83,7 +87,7 @@ public:
         EqualPowerFade(dry_gain, wet_gain,
             constrain(0.01f * mix + mix_cv.InF(), 0.0f, 1.0f));
 
-        for (int ch = 0; ch < Channels; ch++) {
+        for (int ch = 0; ch < Channels(); ch++) {
             channels[ch].glitch_stream.setHold(held);
             channels[ch].glitch_stream.setFreeze(frozen);
             channels[ch].glitch_stream.setSliceSamples(slice_samples);
@@ -276,9 +280,6 @@ public:
     }
 #undef GLITCH_PARAMS
 
-    AudioStream* InputStream()  override { return &input_stream; }
-    AudioStream* OutputStream() override { return &output_stream; }
-
 protected:
     void SetHelp() override {}
 
@@ -286,7 +287,7 @@ private:
     static const uint8_t NUM_DIVS  = 8;
     static const uint8_t NUM_MODES = 4;
     static const int     NUM_ROWS  = 8;
-    static const uint8_t MODE_RATCHET = AudioEffectGlitch::MODE_RATCHET;
+    static const uint8_t MODE_RATCHET = AudioEffectGlitchF32::MODE_RATCHET;
 
     static constexpr const char* DIV_NAMES[] = {
         "1/2", "1/3", "1/4", "1/6", "1/8", "1/16", "1/32", "1/64"
@@ -359,36 +360,24 @@ private:
         static const uint8_t DRY_CH = 0;
         static const uint8_t WET_CH = 1;
 
-        AudioEffectGlitch glitch_stream;
-        AudioMixer<2>     wet_dry_mixer;
+        AudioEffectGlitchF32 glitch_stream;
+        AudioMixer4_F32      wet_dry_mixer;
 
         GlitchChannel()
             : glitch_stream(
                 external_psram_size
-                    ? AudioEffectGlitch::GLITCH_BUFFER_SAMPLES
-                    : AudioEffectGlitch::GLITCH_BUFFER_SAMPLES / 16)
+                    ? AudioEffectGlitchF32::GLITCH_BUFFER_SAMPLES
+                    : AudioEffectGlitchF32::GLITCH_BUFFER_SAMPLES / 16)
         {}
 
-        void Start(HemisphereAudioApplet* owner, int ch,
-                   AudioStream& input, AudioStream& output) {
+        void Start(GlitchApplet* owner, int ch) {
             glitch_stream.Acquire();
-            owner->PatchCable(input,        ch,     glitch_stream,   0);
-            owner->PatchCable(input,        ch,     wet_dry_mixer,   DRY_CH);
-            owner->PatchCable(glitch_stream, 0,     wet_dry_mixer,   WET_CH);
-            owner->PatchCable(wet_dry_mixer, 0,     output,          ch);
+            owner->PatchCableF32(owner->InputF32(), ch, glitch_stream,   0);
+            owner->PatchCableF32(owner->InputF32(), ch, wet_dry_mixer,   DRY_CH);
+            owner->PatchCableF32(glitch_stream,     0,  wet_dry_mixer,   WET_CH);
+            owner->PatchCableF32(wet_dry_mixer,     0,  owner->OutputF32(), ch);
         }
 
         void Stop() { glitch_stream.Release(); }
-    } channels[Channels];
-
-    AudioPassthrough<Channels> input_stream;
-    AudioPassthrough<Channels> output_stream;
+    } channels[STEREO];
 };
-
-// Out-of-line definitions for static constexpr members (C++14 ODR requirement).
-template <AudioChannels Channels>
-constexpr const char* GlitchApplet<Channels>::DIV_NAMES[];
-template <AudioChannels Channels>
-constexpr float GlitchApplet<Channels>::DIV_BEATS[];
-template <AudioChannels Channels>
-constexpr const char* GlitchApplet<Channels>::MODE_NAMES[];

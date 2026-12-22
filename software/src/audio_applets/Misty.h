@@ -1,6 +1,7 @@
 #pragma once
 
-#include "../Audio/AudioEffectMist.h"
+#include "../Audio/AudioMixerF32.h"
+#include "../Audio/AudioEffectMistF32.h"
 
 extern "C" uint8_t external_psram_size;
 
@@ -13,9 +14,9 @@ extern "C" uint8_t external_psram_size;
 //   • Feedback (Fdb) — grain output fed back into the record buffer
 //   • No fixed grain shapes — shape driven by Texture
 //
-// I/O:
-//   Input → [AudioEffectMist] → wet ──────────────────────────────┐
-//   Input →                     → dry ─────────────────────────────┤ AudioMixer<2> → Output
+// I/O (float32 throughout; int16 only at the edge adapters):
+//   Input → [AudioEffectMistF32] → wet ───────────────────────────┐
+//   Input →                        → dry ──────────────────────────┤ AudioMixerF32<2> → Output
 //
 // Freeze:
 //   • AuxButton: latches/unlatches manual freeze (performance use, no cable needed)
@@ -26,14 +27,13 @@ extern "C" uint8_t external_psram_size;
 //   Page 1: Pos, Den, Sz, Spr, PSp
 //   Page 2: Pitch, Fdb, Tex, Mix, Frz
 //
-template <AudioChannels Channels>
-class MistyApplet : public HemisphereAudioApplet {
+class MistyApplet : public HemisphereAudioAppletF32 {
 public:
     const char* applet_name() { return "Misty"; }
 
     void Start() override {
-        for (int ch = 0; ch < Channels; ch++) {
-            channels[ch].Start(this, ch, input_stream, output_stream);
+        for (int ch = 0; ch < Channels(); ch++) {
+            channels[ch].Start(this, ch);
         }
     }
 
@@ -69,7 +69,7 @@ public:
         float dry_gain, wet_gain;
         EqualPowerFade(dry_gain, wet_gain, eff_mix);
 
-        for (int ch = 0; ch < Channels; ch++) {
+        for (int ch = 0; ch < Channels(); ch++) {
             channels[ch].grain_stream.setPosition(eff_pos);
             channels[ch].grain_stream.setDensity(eff_density);
             channels[ch].grain_stream.setSize(eff_size);
@@ -92,7 +92,7 @@ public:
 
         // ── Grain activity bar (y=7) ──────────────────────────────────────────
         uint8_t active = channels[0].grain_stream.ActiveGrainCount();
-        for (uint8_t i = 0; i < AudioEffectMist::MAX_GRAINS; i++) {
+        for (uint8_t i = 0; i < AudioEffectMistF32::MAX_GRAINS; i++) {
             if (i < active) gfxPixel(1 + i, 7);
         }
 
@@ -233,9 +233,6 @@ public:
     }
 #undef MISTIER_PARAMS
 
-    AudioStream* InputStream()  override { return &input_stream; }
-    AudioStream* OutputStream() override { return &output_stream; }
-
 protected:
     void SetHelp() override {}
 
@@ -286,28 +283,24 @@ private:
         static constexpr uint8_t DRY_CH = 0;
         static constexpr uint8_t WET_CH = 1;
 
-        AudioEffectMist grain_stream;
-        AudioMixer<2>     mixer;
+        AudioEffectMistF32 grain_stream;
+        AudioMixerF32<2>     mixer;
 
         Channel()
             : grain_stream(
                 external_psram_size
-                    ? AudioEffectMist::BUFFER_SAMPLES
-                    : AudioEffectMist::BUFFER_SAMPLES / 2)
+                    ? AudioEffectMistF32::BUFFER_SAMPLES
+                    : AudioEffectMistF32::BUFFER_SAMPLES / 2)
         {}
 
-        void Start(HemisphereAudioApplet* owner, int ch,
-                   AudioStream& input, AudioStream& output) {
+        void Start(HemisphereAudioAppletF32* owner, int ch) {
             grain_stream.Acquire();
-            owner->PatchCable(input,       ch, grain_stream, 0);
-            owner->PatchCable(input,       ch, mixer,        DRY_CH);
-            owner->PatchCable(grain_stream, 0, mixer,        WET_CH);
-            owner->PatchCable(mixer,        0, output,       ch);
+            owner->PatchCableF32(owner->InputF32(), ch, grain_stream, 0);
+            owner->PatchCableF32(owner->InputF32(), ch, mixer,        DRY_CH);
+            owner->PatchCableF32(grain_stream,      0,  mixer,        WET_CH);
+            owner->PatchCableF32(mixer,             0,  owner->OutputF32(), ch);
         }
 
         void Stop() { grain_stream.Release(); }
-    } channels[Channels];
-
-    AudioPassthrough<Channels> input_stream;
-    AudioPassthrough<Channels> output_stream;
+    } channels[STEREO];
 };

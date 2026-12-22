@@ -82,9 +82,11 @@ struct Registry {
     }
 
     const char* getName(int index) const {
+      if (index < 0 || index > (int)Size) return "?!?";
       return getNames()[index];
     }
     const uint8_t* getIcon(int index) const {
+      if (index < 0 || index > (int)Size) return ZAP_ICON;
       return getIcons()[index];
     }
 
@@ -101,10 +103,14 @@ struct Registry {
             return nullptr;
         }
         if (!instances[slot][idx]) {
-            Serial.printf("Free RAM: %d\n", OC::CORE::FreeRam());
-            Serial.printf("AppletRegistry: new - ID: %u Index: %d Slot: %u\n", id, idx, slot);
+            SERIAL_PRINTLN("Free RAM: %d\n", OC::CORE::FreeRam());
+            SERIAL_PRINTLN("AppletRegistry: new - ID: %u Index: %d Slot: %u\n", id, idx, slot);
             instances[slot][idx] = factories[idx]();
-            Serial.println(instances[slot][idx]->applet_name());
+            if (instances[slot][idx]) {
+                SERIAL_PRINTLN(instances[slot][idx]->applet_name());
+            } else {
+                SERIAL_PRINTLN("AppletRegistry: allocation failed!");
+            }
         }
         return instances[slot][idx];
     }

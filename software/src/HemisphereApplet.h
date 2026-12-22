@@ -92,8 +92,6 @@ static constexpr bool ALWAYS_SHOW_ICONS = false;
 class HemisphereApplet {
 public:
     static int cursor_countdown[APPLET_CURSOR_COUNT];
-    static int16_t cursor_start_x;
-    static int16_t cursor_start_y;
     static const char* help[HELP_LABEL_COUNT];
     static EncoderEditor enc_edit[APPLET_CURSOR_COUNT];
 
@@ -106,6 +104,7 @@ public:
     virtual void Reset() { };
     virtual void Controller() = 0;
     virtual void View() = 0;
+    void View() const { const_cast<HemisphereApplet*>(this)->View(); }
     virtual uint64_t OnDataRequest() = 0;
     virtual void OnDataReceive(uint64_t data) = 0;
     virtual void OnButtonPress() { CursorToggle(); };
@@ -115,7 +114,19 @@ public:
       View();
       graphics.drawBitmap8(96 - (hemisphere & 1)*64, 28, 8, (hemisphere & 1) ? RIGHT_ICON : LEFT_ICON);
     }
+    void DrawFullScreen() const { const_cast<HemisphereApplet*>(this)->DrawFullScreen(); }
     virtual void AuxButton() { CancelEdit(); }
+    virtual void OnMIDINote(uint8_t channel, uint8_t note, uint8_t velocity) { }
+    virtual void OnMIDIMessage(const MIDIMessage &msg) {
+        if ((msg.message & 0xF0) == 0x90 && msg.data2 > 0) {
+            OnMIDINote(msg.channel, msg.data1, msg.data2);
+        }
+    }
+
+    void Restart() {
+      Unload();
+      Start();
+    }
 
     // Arbitrary applet data blobs, key format:
     // 5-bit preset ID
@@ -168,8 +179,8 @@ public:
     inline bool EditMode() const {
       return (enc_edit[hemisphere].isEditing);
     }
-    void SetLabel(const char *str) { enc_edit[hemisphere].label = str; }
-    void SetAux(bool aux) { enc_edit[hemisphere].aux_action = aux; }
+    void SetLabel(const char *str) const { enc_edit[hemisphere].label = str; }
+    void SetAux(bool aux) const { enc_edit[hemisphere].aux_action = aux; }
 
     template<typename T>
     void MoveCursor(T &cursor, int direction, int max) {
@@ -261,8 +272,8 @@ public:
     void gfxPrint(int x, int y, HS::QuantEngine &q_eng, bool overlay = true) const;
     void gfxPrint(int x_adv, int num) const; // Print number with character padding
 
-    void gfxStartCursor(int x, int y);
-    void gfxStartCursor();
+    void gfxStartCursor(int x, int y) const;
+    void gfxStartCursor() const;
     void gfxEndCursor(bool selected, bool spicy = false, const char *str = nullptr, const char *extra_str = nullptr) const;
     void gfxEndCursor(bool selected, const char *extra_str) const {
       gfxEndCursor(selected, false, nullptr, extra_str);
@@ -292,7 +303,7 @@ public:
     inline int gfxGetPrintPosY() const { return graphics.getPrintPosY(); }
 
     template<typename... Args>
-    void gfxPrintfn(int x, int y, int n, const char *format,  Args ...args) {
+    void gfxPrintfn(int x, int y, int n, const char *format,  Args ...args) const {
         graphics.setPrintPos(x + gfx_offset, y);
         graphics.printf(format, args...);
     }
@@ -325,9 +336,7 @@ public:
       if (IsEditingInputMap()) {
         switch (selected_input_map.index()) {
           case CV_INPUT_MAP: {
-            int8_t& att
-              = std::get<CVInputMap*>(selected_input_map)->attenuversion;
-            att = constrain(att + direction, -127, 127); // 448% range
+            std::get<CVInputMap*>(selected_input_map)->ChangeAtten(direction);
             break;
           }
           case DIGITAL_INPUT_MAP: {
@@ -347,7 +356,7 @@ public:
         gfxClear(0, 0, 63, 11);
         switch (selected_input_map.index()) {
           case CV_INPUT_MAP: {
-            int tenths = Atten(std::get<CVInputMap*>(selected_input_map)->attenuversion);
+            int tenths = Atten(std::get<CVInputMap*>(selected_input_map)->get_atten());
             gfxPos(32 - 7 * 6 / 2 + pad(10000, tenths) - 6*(abs(tenths)<10), 2);
             if (tenths < 0) gfxPrint("-");
             graphics.printf("%d.%d%%", abs(tenths) / 10, abs(tenths) % 10);
@@ -400,6 +409,7 @@ protected:
 
     HEM_SIDE hemisphere; // Which hemisphere (0, 1, ...) this applet uses
     virtual void SetHelp() = 0;
+    void SetHelp() const { const_cast<HemisphereApplet*>(this)->SetHelp(); }
 
     /* Forces applet's Start() method to run the next time the applet is selected. This
      * allows an applet to start up the same way every time, regardless of previous state.
@@ -407,7 +417,6 @@ protected:
     void AllowRestart() {
         applet_started = 0;
     }
-
 
     /* ADC Lag: There is a small delay between when a digital input can be read and when an ADC can be
      * read. The ADC value lags behind a bit in time. So StartADCLag() and EndADCLag() are used to
@@ -437,11 +446,11 @@ protected:
       return HS::GetLatestNoteNumber(ch);
     }
     int Quantize(int ch, int cv, int root = 0, int transpose = 0) {
-      HS_ASSERT(ch >= 0 && ch <= 1, "channel out of range!");
+      HS_ASSERT_FAIL(ch >= 0 && ch <= 1, "channel out of range!", 0);
       return HS::Quantize(ch + io_offset, cv, root, transpose);
     }
     int QuantizerLookup(int ch, int note) {
-      HS_ASSERT(ch >= 0 && ch <= 1, "channel out of range!");
+      HS_ASSERT_FAIL(ch >= 0 && ch <= 1, "channel out of range!", 0);
       return HS::QuantizerLookup(ch + io_offset, note);
     }
     void QuantizerConfigure(int ch, int scale, uint16_t mask = 0xffff) {

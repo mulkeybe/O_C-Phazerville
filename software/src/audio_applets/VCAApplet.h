@@ -1,10 +1,16 @@
 #pragma once
 
-#include "../Audio/AudioVCA.h"
-#include "../Audio/InterpolatingStream.h"
+// F32-native: the VCA gain path and level CV run on float32 blocks
+// (AudioVCA_F32 / InterpolatingStreamF32), so the shaped CV reaches the gain
+// stage at full float precision instead of q15 and the signal is never
+// requantized between stages. The chain still sees int16 via the
+// HemisphereAudioAppletF32 edge adapters. Params, ranges, and UI are
+// unchanged.
 
-template <AudioChannels Channels>
-class VcaApplet : public HemisphereAudioApplet {
+#include "../Audio/AudioVCA_F32.h"
+#include "../Audio/InterpolatingStreamF32.h"
+
+class VcaApplet : public HemisphereAudioAppletF32 {
 public:
   const char* applet_name() {
     return "VCA";
@@ -15,10 +21,10 @@ public:
     // with ZOH
     cv_stream.Method(INTERPOLATION_LINEAR);
     cv_stream.Acquire();
-    for (int i = 0; i < Channels; i++) {
-      PatchCable(input, i, vcas[i], 0);
-      PatchCable(cv_stream, 0, vcas[i], 1);
-      PatchCable(vcas[i], 0, output, i);
+    for (int i = 0; i < Channels(); i++) {
+      PatchCableF32(InputF32(), i, vcas[i], 0);
+      PatchCableF32(cv_stream, 0, vcas[i], 1);
+      PatchCableF32(vcas[i], 0, OutputF32(), i);
     }
     SetLevel(level);
     SetBias(bias);
@@ -33,7 +39,7 @@ public:
   void Controller() {
     float lin_cv = level_cv.InF(1.0f);
     float cv = shape > 0 ? varexp(0.3f * shape, lin_cv) : lin_cv;
-    cv_stream.Push(float_to_q15(invert ? -cv : cv));
+    cv_stream.Push(invert ? -cv : cv);
   }
 
   void View() {
@@ -132,13 +138,6 @@ public:
     SetRectify(rectify);
   }
 
-  AudioStream* InputStream() override {
-    return &input;
-  }
-  AudioStream* OutputStream() override {
-    return &output;
-  }
-
   void SetLevel(int lvl) {
     level = constrain(lvl, LVL_MIN_DB - 1, LVL_MAX_DB);
     float lvl_scalar = level < LVL_MIN_DB ? 0.0f : dbToScalar(level);
@@ -171,10 +170,8 @@ private:
   bool rectify = true;
   bool invert = false;
 
-  AudioPassthrough<Channels> input;
-  InterpolatingStream<> cv_stream;
-  std::array<AudioVCA, Channels> vcas;
-  AudioPassthrough<Channels> output;
+  InterpolatingStreamF32<> cv_stream;
+  std::array<AudioVCA_F32, STEREO> vcas;
 
   // Gives variable curve exponent by controlling the base normalized to go from
   // 0 to 1 for powers 0 to 1.

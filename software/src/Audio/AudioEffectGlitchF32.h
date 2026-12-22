@@ -1,7 +1,16 @@
 #pragma once
 
+// Float32 port of AudioEffectGlitch (see AudioEffectGlitch.h): same slice
+// capture, loop modes, micro-fades, and Bit/Smp/Off logic, but the circular
+// buffer stores float32 and the wet path stays float end to end, so held
+// slices and fades never truncate to int16. Bit crush is the one deliberately
+// int-domain operation: it quantizes through the same 16-bit shift math as the
+// original ((raw >> bits) << bits) so each Bit setting sounds identical; at
+// Bit=0 it is a true bypass and full float precision passes through.
+
 #include "AudioBuffer.h"
 #include "../dsputils.h"
+#include "../extern/f32/AudioStream_F32.h"
 #include <Audio.h>
 
 // Thin subclass of ExtAudioBuffer that exposes write position and raw buffer
@@ -14,17 +23,7 @@ public:
     T ReadAt(size_t idx)  const { return this->buffer[idx]; }
 };
 
-// Live-input stutter/glitch effect. Continuously records audio into a circular
-// buffer. When hold is set, freezes the read position at a slice_samples-wide
-// window and loops it. Three modes: forward, reverse, ping-pong.
-//
-// This class is the wet-signal-only DSP object; dry/wet blending is handled
-// upstream by AudioMixer<2> in GlitchApplet. In BYPASS state (hold=false),
-// the output mirrors the input unchanged so the mixer always gets a signal.
-//
-// Parameters are marked volatile because setters are called from the ISR
-// (Controller()) while update() runs from the higher-priority audio interrupt.
-class AudioEffectGlitch : public AudioStream {
+class AudioEffectGlitchF32 : public AudioStream_F32 {
 public:
     static const size_t GLITCH_BUFFER_SAMPLES = 48000; // 1 sec at 48 kHz
     static const size_t FADE_SAMPLES = 64;             // ~1.3 ms micro-fade
@@ -34,8 +33,8 @@ public:
     static const uint8_t MODE_PING   = 2;
     static const uint8_t MODE_RATCHET = 3;
 
-    AudioEffectGlitch(size_t buf_len = GLITCH_BUFFER_SAMPLES)
-        : AudioStream(1, input_queue_array), g_buffer(buf_len) {}
+    AudioEffectGlitchF32(size_t buf_len = GLITCH_BUFFER_SAMPLES)
+        : AudioStream_F32(1, input_queue_array), g_buffer(buf_len) {}
 
     void Acquire() { g_buffer.Acquire(); }
     void Release() { g_buffer.Release(); }
@@ -59,10 +58,10 @@ public:
     void setOffset(uint8_t o)   { offset_   = o & 0x0F; }
 
     void update() override {
-        audio_block_t* in  = receiveReadOnly(0);
-        audio_block_t* out = allocate();
+        audio_block_f32_t* in  = receiveReadOnly_f32(0);
+        audio_block_f32_t* out = AudioStream_F32::allocate_f32();
         if (!out) {
-            if (in) release(in);
+            if (in) AudioStream_F32::release(in);
             return;
         }
 
@@ -97,7 +96,7 @@ public:
         was_held_ = cur_hold;
 
         // Record incoming audio unless freeze is active.
-        if (in && !cur_freeze) g_buffer.Write(in);
+        if (in && !cur_freeze) g_buffer.Write(in->data, AUDIO_BLOCK_SAMPLES);
 
         // LIVE FX mode: FWD + offset=0 + hold (and not frozen) routes live audio
         // through bit crush / sample decimation directly, ignoring div/slice logic.
@@ -108,28 +107,28 @@ public:
                 for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
                     if (live_dec_counter_ == 0)
                         live_dec_held_ = in->data[i];
-                    int16_t raw = live_dec_held_;
+                    float raw = live_dec_held_;
                     if (cur_bits > 0)
-                        raw = (int16_t)((raw >> cur_bits) << cur_bits);
+                        raw = CrushBits(raw, cur_bits);
                     out->data[i] = raw;
                     if (++live_dec_counter_ >= dec_factor)
                         live_dec_counter_ = 0;
                 }
             } else {
-                memset(out->data, 0, AUDIO_BLOCK_SAMPLES * sizeof(int16_t));
+                std::fill_n(out->data, AUDIO_BLOCK_SAMPLES, 0.0f);
             }
-            transmit(out, 0);
-            release(out);
-            if (in) release(in);
+            AudioStream_F32::transmit(out);
+            AudioStream_F32::release(out);
+            if (in) AudioStream_F32::release(in);
             return;
         }
 
         if (!cur_hold || !g_buffer.IsReady()) {
             // BYPASS: pass input through unchanged.
             if (in) {
-                memcpy(out->data, in->data, AUDIO_BLOCK_SAMPLES * sizeof(int16_t));
+                memcpy(out->data, in->data, AUDIO_BLOCK_SAMPLES * sizeof(float));
             } else {
-                memset(out->data, 0, AUDIO_BLOCK_SAMPLES * sizeof(int16_t));
+                std::fill_n(out->data, AUDIO_BLOCK_SAMPLES, 0.0f);
             }
         } else {
             // STUTTER: loop the frozen slice with optional micro-fades.
@@ -178,11 +177,12 @@ public:
                 }
 
                 // Bit crush: quantise to (16 - cur_bits) effective bits.
-                int16_t raw = g_buffer.ReadAt(read_ptr);
+                float raw = g_buffer.ReadAt(read_ptr);
                 if (cur_bits > 0) {
-                    raw = (int16_t)((raw >> cur_bits) << cur_bits);
+                    raw = CrushBits(raw, cur_bits);
                 }
-                out->data[i] = Clip16((float)raw * fade);
+                // No Clip16 here: headroom stays float until the edge converter.
+                out->data[i] = raw * fade;
 
                 // Advance position within loop; wrap and handle ping-pong toggle.
                 pos_++;
@@ -196,14 +196,24 @@ public:
             }
         }
 
-        transmit(out, 0);
-        release(out);
-        if (in) release(in);
+        AudioStream_F32::transmit(out);
+        AudioStream_F32::release(out);
+        if (in) AudioStream_F32::release(in);
     }
 
 private:
-    GlitchBuffer<int16_t> g_buffer;
-    audio_block_t* input_queue_array[1];
+    // Same quantisation the int16 version got for free from its storage:
+    // clamp to the 16-bit grid, arithmetic-shift away `bits` LSBs, restore.
+    static inline float CrushBits(float x, uint8_t bits) {
+        int32_t q = (int32_t)(x * 32768.0f);
+        if (q > 32767) q = 32767;
+        else if (q < -32768) q = -32768;
+        q = (q >> bits) << bits;
+        return (float)q * (1.0f / 32768.0f);
+    }
+
+    GlitchBuffer<float> g_buffer;
+    audio_block_f32_t* input_queue_array[1];
 
     // Written from Controller() (ISR), read from update() (audio interrupt).
     volatile bool    hold_          = false;
@@ -220,6 +230,6 @@ private:
     size_t slice_start_ = 0;
     size_t pos_         = 0;
     size_t live_dec_counter_ = 0; // sample-hold counter for LIVE FX mode
-    int16_t live_dec_held_   = 0; // last held sample for LIVE FX mode
+    float  live_dec_held_    = 0.0f; // last held sample for LIVE FX mode
     bool   ping_fwd_    = true;
 };

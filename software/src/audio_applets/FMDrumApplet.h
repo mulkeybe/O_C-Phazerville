@@ -1,15 +1,15 @@
 #pragma once
 
-#include "synth_waveform.h"
-#include "synth_whitenoise.h"
-#include "../src/Audio/filter_variable2.h"
+#include "../Audio/synth_waveform_F32.h"
+#include "../Audio/synth_whitenoise_F32.h"
+#include "../Audio/filter_variable2_F32.h"
+#include "../Audio/AudioMixerF32.h"
+#include "../Audio/InterpolatingStreamF32.h"
+#include "../Audio/AudioVCA_F32.h"
 
-class FMDrumApplet : public HemisphereAudioApplet {
+class FMDrumApplet : public HemisphereAudioAppletF32 {
 public:
     const char* applet_name() { return "FMDrum"; }
-
-    AudioStream* InputStream()  override { return &input_stream; }
-    AudioStream* OutputStream() override { return &output_mixer; }
 
     void Start() override {
         // Acquire interpolating streams
@@ -56,28 +56,29 @@ public:
 
         // --- Cable routing ---
         // FM chain
-        PatchCable(modulator,       0, mod_vca,      0);
-        PatchCable(fm_idx_stream,   0, mod_vca,      1);
-        PatchCable(mod_vca,         0, carrier,      0);  // PM mod input
+        PatchCableF32(modulator,       0, mod_vca,      0);
+        PatchCableF32(fm_idx_stream,   0, mod_vca,      1);
+        PatchCableF32(mod_vca,         0, carrier,      0);  // PM mod input
 
         // Carrier → amp envelope → mixer ch0
-        PatchCable(carrier,         0, amp_vca,      0);
-        PatchCable(amp_env_stream,  0, amp_vca,      1);
-        PatchCable(amp_vca,         0, output_mixer, 0);
+        PatchCableF32(carrier,         0, amp_vca,      0);
+        PatchCableF32(amp_env_stream,  0, amp_vca,      1);
+        PatchCableF32(amp_vca,         0, output_mixer, 0);
 
         // Noise chain: noise → HPF → noise VCA → mixer ch1
-        PatchCable(noise_gen,       0, noise_hpf,    0);
-        PatchCable(noise_hpf,       2, noise_vca,    0);  // output 2 = HP
-        PatchCable(noise_env_stream,0, noise_vca,    1);
-        PatchCable(noise_vca,       0, output_mixer, 1);
+        PatchCableF32(noise_gen,       0, noise_hpf,    0);
+        PatchCableF32(noise_hpf,       2, noise_vca,    0);  // output 2 = HP
+        PatchCableF32(noise_env_stream,0, noise_vca,    1);
+        PatchCableF32(noise_vca,       0, output_mixer, 1);
 
         // Passthrough: audio in → mixer ch2 (level via mixer gain)
-        PatchCable(input_stream,    0, output_mixer, 2);
+        PatchCableF32(InputF32(),      0, output_mixer, 2);
+        PatchCableF32(output_mixer,    0, OutputF32(),  0);
 
         // Prime streams to silence
-        fm_idx_stream.Push(float_to_q15(0.0f));
-        amp_env_stream.Push(float_to_q15(0.0f));
-        noise_env_stream.Push(float_to_q15(0.0f));
+        fm_idx_stream.Push(0.0f);
+        amp_env_stream.Push(0.0f);
+        noise_env_stream.Push(0.0f);
     }
 
     void Unload() override {
@@ -148,12 +149,9 @@ public:
         modulator.frequency(constrain(carrier_hz * eff_rto * 0.1f, 1.f, 20000.f));
 
         // --- Push envelope values to audio streams ---
-        fm_idx_stream.Push(
-            float_to_q15(constrain(fm_env * eff_fmi * 0.01f, 0.f, 1.f)));
-        amp_env_stream.Push(
-            float_to_q15(constrain(amp_env, 0.f, 1.f)));
-        noise_env_stream.Push(
-            float_to_q15(constrain(noise_env, 0.f, 1.f)));
+        fm_idx_stream.Push(constrain(fm_env * eff_fmi * 0.01f, 0.f, 1.f));
+        amp_env_stream.Push(constrain(amp_env, 0.f, 1.f));
+        noise_env_stream.Push(constrain(noise_env, 0.f, 1.f));
 
         // --- Mixer gains: drum scales with mix, passthrough inversely ---
         float mix_gain = eff_mix * 0.01f;
@@ -161,21 +159,21 @@ public:
         output_mixer.gain(1, constrain(eff_noi * mix_gain * 0.01f, 0.f, 2.f));
     }
 
-    void View() override {
+    FLASHMEM void View() override {
         if (trigger_flash)
             gfxIcon(56, 2, ZAP_ICON);
 
         // Draw 6 visible rows from scroll_top (scroll_top is a row index)
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < SHOW_ROWS; ++i) {
             int row = scroll_top + i;
             if (row >= NUM_ROWS) break;
-            DrawRow(row, 15 + i * 8);
+            DrawRow(row, 15 + i * ROW_HEIGHT);
         }
 
         // Scroll arrows
         if (scroll_top > 0)
             gfxIcon(57, 14, UP_ICON);
-        if (scroll_top + 6 < NUM_ROWS)
+        if (scroll_top + SHOW_ROWS < NUM_ROWS)
             gfxIcon(57, 56, DOWN_ICON);
 
         gfxDisplayInputMapEditor();
@@ -185,12 +183,8 @@ public:
         if (!EditMode()) {
             MoveCursor(cursor, direction, NUM_CURSORS - 1);
             // Scroll to keep active row visible
-            int row = cursorToRow(cursor);
-            if (row < scroll_top)
-                scroll_top = row;
-            else if (row >= scroll_top + 6)
-                scroll_top = row - 5;
-            scroll_top = constrain(scroll_top, 0, NUM_ROWS - 6);
+            scroll_top = cursorToRow(cursor) - 2;
+            CONSTRAIN(scroll_top, 0, NUM_ROWS - SHOW_ROWS);
             return;
         }
 
@@ -285,7 +279,9 @@ private:
         NUM_CURSORS  // 20
     };
 
-    static const int NUM_ROWS = 11; // TRG, PRESET, + 9 param-pair rows
+    static constexpr int NUM_ROWS = 11; // TRG, PRESET, + 9 param-pair rows
+    static constexpr int SHOW_ROWS = 6;
+    static constexpr int ROW_HEIGHT = 8;
 
     int8_t cursorToRow(int8_t c) const {
         if (c <= PRESET) return c;
@@ -327,18 +323,17 @@ private:
     uint8_t preset_idx  = 9;  // 9 = sentinel "---": params from savestate, not a named preset (NUM_PRESETS=8, Rnd=8, None=9)
 
     // --- Audio objects ---
-    AudioPassthrough<MONO>       input_stream;
-    AudioSynthWaveform           modulator;
-    InterpolatingStream<>        fm_idx_stream;
-    AudioVCA                     mod_vca;
-    AudioSynthWaveformModulated  carrier;
-    InterpolatingStream<>        amp_env_stream;
-    AudioVCA                     amp_vca;
-    AudioSynthNoiseWhite         noise_gen;
-    AudioFilterStateVariable2    noise_hpf;
-    InterpolatingStream<>        noise_env_stream;
-    AudioVCA                     noise_vca;
-    AudioMixer<3>                output_mixer;
+    AudioSynthWaveformF32           modulator;
+    InterpolatingStreamF32<>        fm_idx_stream;
+    AudioVCA_F32                    mod_vca;
+    AudioSynthWaveformModulatedF32  carrier;
+    InterpolatingStreamF32<>        amp_env_stream;
+    AudioVCA_F32                    amp_vca;
+    AudioSynthNoiseWhiteF32         noise_gen;
+    AudioFilterStateVariable2F32    noise_hpf;
+    InterpolatingStreamF32<>        noise_env_stream;
+    AudioVCA_F32                    noise_vca;
+    AudioMixerF32<3>                output_mixer;
 
     // --- Preset system ---
     struct FMDrumPreset {
@@ -353,7 +348,7 @@ private:
         const char* name;
     };
 
-    static const int NUM_PRESETS = 8;
+    static constexpr int NUM_PRESETS = 8;
     static constexpr FMDrumPreset PRESETS[NUM_PRESETS] = {
         //        hz   dec  swp  rto  fmi   fmd noi  ndc  name
         {  60,   500,  80,  10,  90,  200,   5,  30, "Kick"  },
@@ -392,7 +387,7 @@ private:
 
     // DrawRow renders a display row (by row index 0..NUM_ROWS-1).
     // Each param row shows value cursor then CV source cursor inline.
-    void DrawRow(int row, int y) {
+    FLASHMEM void DrawRow(int row, int y) const {
         switch (row) {
             case 0: // TRG
                 gfxPrint(1, y, "TRG:");

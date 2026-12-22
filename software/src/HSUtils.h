@@ -20,7 +20,8 @@
 #define HEMISPHERE_CENTER_CV ((HEMISPHERE_MAX_CV-HEMISPHERE_MIN_CV)/2)
 #define HEMISPHERE_3V_CV (3 * ONE_OCTAVE)
 #define HEMISPHERE_CENTER_INPUT_CV (NorthernLightModular*HEMISPHERE_MAX_CV/2)
-#define HEMISPHERE_MAX_INPUT_CV (6*ONE_OCTAVE + NorthernLightModular*(4*ONE_OCTAVE)) // 6V or 10V
+// full scale for CV inputs: 6V Eurorack, 5V Serge (+/-5V), 10V Buchla
+#define HEMISPHERE_MAX_INPUT_CV (NLMSerge ? 5*ONE_OCTAVE : 6*ONE_OCTAVE + NorthernLightModular*(4*ONE_OCTAVE))
 #define HEMISPHERE_CENTER_DETENT 80
 #define HEMISPHERE_CLOCK_TICKS 17 // one millisecond
 #define HEMISPHERE_CURSOR_TICKS 5000
@@ -43,8 +44,14 @@
     PokePopup(ERROR_POPUP, msg); \
     return; \
   } do {} while(0)
+#define HS_ASSERT_FAIL(condition, msg, failval) \
+  if (!(condition)) { \
+    PokePopup(ERROR_POPUP, msg); \
+    return failval; \
+  } do {} while(0)
 #else
 #define HS_ASSERT(cond, msg)
+#define HS_ASSERT_FAIL(cond, msg, fail)
 #endif
 
 namespace HS {
@@ -233,7 +240,7 @@ namespace HS {
 
   extern DigitalInputMap jump_trig_;
 
-  extern int preset_id;
+  extern int preset_id, audio_preset_id;
 
   extern uint8_t midi_thru_disable;
   extern uint8_t midi_clkrx_disable;
@@ -284,6 +291,7 @@ namespace HS {
   util::TuringShiftRegister& GetTM(int index);
   QuantEngine& GetQEngine(int index);
 
+  extern const int16_t hann_lut[256];
   extern const uint16_t kStageTicks[256]; // for AD and ADSR
   // shape LUTs
   extern const uint16_t kShapeExponential[256];

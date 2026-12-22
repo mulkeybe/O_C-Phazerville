@@ -1,10 +1,15 @@
 #pragma once
+#include <new>
 
 #include "HemisphereApplet.h"
 #include "dsputils.h"
-#include "Audio/effect_reverb_schroeder.h"
+#include "Audio/effect_reverb_schroeder_F32.h"
+#include "Audio/effect_freeverb_F32.h"
+#include "Audio/effect_dynamics_F32.h"
+#include "f32/AudioStream_F32.h"
 #include "src/Audio/effect_dynamics.h"
 #include <AudioStream.h>
+#include "Audio/AudioPassthrough.h"
 
 enum AudioChannels : uint8_t {
   NONE,
@@ -14,10 +19,9 @@ enum AudioChannels : uint8_t {
 
 class HemisphereAudioApplet : public HemisphereApplet {
 public:
-
-  static Factory<AudioEffectReverbSchroeder, 8> bung_factory;
-  // static Factory<AudioEffectFreeverb, 8> verb_factory;
-  static Factory<AudioEffectDynamics, 20> compressor_factory;
+  static Factory<AudioEffectReverbSchroederF32, 8> bung_factory;
+  static Factory<AudioEffectFreeverbF32, 8> verb_factory;
+  static Factory<AudioEffectDynamicsF32, 20> compressor_f32_factory;
 
   static const uint_fast8_t CONFIG_SIZE = 4;
   static const uint_fast8_t MAX_CABLES = 32;
@@ -26,8 +30,15 @@ public:
   static const int LVL_MIN_DB = -90;
   static const int LVL_MAX_DB = 90;
 
+  AudioChannels channels = AudioChannels::NONE;
+  void SetChannels(AudioChannels ch) { channels = ch; }
+  const AudioChannels Channels() const { return channels; }
+
+  AudioConnection_F32* cables_f32 = nullptr;
+  size_t cable_f32_count = 0;
   AudioConnection* cables = nullptr;
   size_t cable_count;
+
   size_t slot_index = 0;
   void SetSlot(size_t slot) {
     slot_index = slot;
@@ -38,17 +49,21 @@ public:
   virtual const uint64_t applet_id() {
     return strhash(applet_name());
   };
-  virtual AudioStream* InputStream() = 0;
-  virtual AudioStream* OutputStream() = 0;
+
+  virtual AudioStream_F32& InputStream() = 0;
+  virtual AudioStream_F32& OutputStream() = 0;
+  virtual AudioStream_F32& InputF32() = 0;
+  virtual AudioStream_F32& OutputF32() = 0;
+
   virtual void mainloop() {}
 
   virtual void OnDataReceive(uint64_t data) {
-    Serial.println(
+    SERIAL_PRINTLN(
       "Warning: default OnDataReceive() called; either override this or OnDataReceive(const std::<array<uint64_t, CONFIG_SIZE>& data)"
     );
   }
   virtual uint64_t OnDataRequest() {
-    Serial.println(
+    SERIAL_PRINTLN(
       "Warning: default OnDataRequest() called; either override this or OnDataRequest(std::<array<uint64_t, CONFIG_SIZE>& data)"
     );
     return 0;
@@ -80,33 +95,46 @@ public:
 
     cables[cable_count++].connect(source, s_ch, dest, d_ch);
   }
+  void PatchCableF32(AudioStream_F32& source, uint8_t s_ch, AudioStream_F32& dest, uint8_t d_ch) {
+    if (!cables_f32) cables_f32 = new AudioConnection_F32[MAX_CABLES];
+    if (cable_f32_count >= MAX_CABLES) {
+      HS::PokePopup(HS::MESSAGE_POPUP, "AUDIO MAXED!!");
+      return;
+    }
+    cables_f32[cable_f32_count++].connect(source, s_ch, dest, d_ch);
+  }
 
-  AudioEffectReverbSchroeder *GetBungverb() {
+  AudioEffectReverbSchroederF32 *GetBungverb() {
     return bung_factory.get();
   }
-  void ReleaseBungverb(AudioEffectReverbSchroeder* verb) {
+  void ReleaseBungverb(AudioEffectReverbSchroederF32* verb) {
     bung_factory.release(verb);
   }
 
-  // AudioEffectFreeverb *GetFreeverb() {
-  //   return verb_factory.get();
-  // }
-  // void ReleaseFreeverb(AudioEffectFreeverb* verb) {
-  //   verb_factory.release(verb);
-  // }
-
-  AudioEffectDynamics *GetComp() {
-    return compressor_factory.get();
+  AudioEffectFreeverbF32 *GetFreeverb() {
+    return verb_factory.get();
   }
-  void ReleaseComp(AudioEffectDynamics* comp) {
-    compressor_factory.release(comp);
+  void ReleaseFreeverb(AudioEffectFreeverbF32* verb) {
+    verb_factory.release(verb);
   }
 
-  void Disconnect() {
+  AudioEffectDynamicsF32 *GetCompF32() {
+    return compressor_f32_factory.get();
+  }
+  void ReleaseCompF32(AudioEffectDynamicsF32* comp) {
+    compressor_f32_factory.release(comp);
+  }
+
+  virtual void Disconnect() {
     for (size_t i = 0; i < cable_count; ++i) {
       cables[i].disconnect();
     }
     cable_count = 0;
+
+    for (size_t i = 0; i < cable_f32_count; ++i) {
+      cables_f32[i].disconnect();
+    }
+    cable_f32_count = 0;
   }
 
   void gfxPrintTuningIndicator(int16_t pitch) {
@@ -140,5 +168,39 @@ public:
   void gfxPrintDb(int db) {
     if (db < LVL_MIN_DB) gfxPrint("   - ");
     else graphics.printf("%3ddB", db);
+  }
+};
+
+// I'm making this always Stereo.
+// Extra channels won't be processed if not connected with PatchCable's
+class HemisphereAudioAppletF32 : public HemisphereAudioApplet {
+private:
+  // Objects update in construction order; the output stream and adapter are built
+  // on first use (after the applet's DSP) so they don't receive a block late.
+  AudioPassthroughF32<STEREO> input_stream;
+  alignas(AudioPassthroughF32<STEREO>) uint8_t output_storage[sizeof(AudioPassthroughF32<STEREO>)];
+  AudioPassthroughF32<STEREO>* output_stream = nullptr;
+
+  // todo: get rid of converters when everything is refactored
+  alignas(AudioConvertI16toF32Multi<STEREO>) uint8_t adapter_storage[sizeof(AudioConvertI16toF32Multi<STEREO>)];
+  AudioConvertI16toF32Multi<STEREO>* output_adapter = nullptr;
+  AudioConvertF32toI16Multi<STEREO> input_adapter;
+  // applets are responsible for connecting F32 streams to converters
+
+public:
+  AudioStream_F32& InputStream() {
+    return input_adapter;
+  }
+  AudioStream_F32& OutputStream() {
+    if (!output_adapter) output_adapter = new (adapter_storage) AudioConvertI16toF32Multi<STEREO>();
+    return *output_adapter;
+  }
+  AudioStream_F32& InputF32() {
+    return input_stream;
+  }
+  AudioStream_F32& OutputF32() {
+    // never destroyed: applets live for the whole run
+    if (!output_stream) output_stream = new (output_storage) AudioPassthroughF32<STEREO>();
+    return *output_stream;
   }
 };

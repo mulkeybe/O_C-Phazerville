@@ -1,7 +1,9 @@
 #pragma once
 
-template <AudioChannels Channels>
-class UpsampledApplet : public HemisphereAudioApplet {
+#include "../Audio/AudioMixerF32.h"
+#include "../Audio/InterpolatingStreamF32.h"
+
+class UpsampledApplet : public HemisphereAudioAppletF32 {
 public:
   const char* applet_name() {
     return "Upsampled";
@@ -11,10 +13,10 @@ public:
     interp_stream.Acquire();
     interp_stream.Method(static_cast<InterpolationMethod>(method));
 
-    for (int c = 0; c < Channels; c++) {
-      PatchCable(interp_stream, 0, mixer[c], 0);
-      PatchCable(input_stream, c, mixer[c], 1);
-      PatchCable(mixer[c], 0, output_stream, c);
+    for (int c = 0; c < Channels(); c++) {
+      PatchCableF32(interp_stream, 0, mixer[c], 0);
+      PatchCableF32(InputF32(), c, mixer[c], 1);
+      PatchCableF32(mixer[c], 0, OutputF32(), c);
       mixer[c].gain(0, 1.0f);
       mixer[c].gain(1, 1.0f);
     }
@@ -32,8 +34,9 @@ public:
 
     if (ac_couple) in -= lp;
 
-    const float scalar = -31267.0f / HEMISPHERE_MAX_CV;
-    interp_stream.Push(Clip16((gain_cv.InF(0.0f) + dbToScalar(gain)) * scalar * in));
+    // full scale CV -> about -0.95, the stream clips to [-1, 1)
+    const float scalar = -31267.0f / 32768.0f / HEMISPHERE_MAX_CV;
+    interp_stream.Push((gain_cv.InF(0.0f) + dbToScalar(gain)) * scalar * in);
   }
 
   void View() override {
@@ -124,21 +127,12 @@ public:
     CONSTRAIN(method, 0, 2);
   }
 
-  AudioStream* InputStream() override {
-    return &input_stream;
-  }
-  AudioStream* OutputStream() override {
-    return &output_stream;
-  };
-
 protected:
   void SetHelp() override {}
 
 private:
-  AudioPassthrough<Channels> input_stream;
-  InterpolatingStream<> interp_stream;
-  AudioMixer<2> mixer[Channels];
-  AudioPassthrough<Channels> output_stream;
+  InterpolatingStreamF32<> interp_stream;
+  AudioMixerF32<2> mixer[STEREO];
 
   float lp = 0.0f;
   int cursor = 0;
