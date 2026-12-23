@@ -25,6 +25,11 @@
 
 #include <Arduino.h>
 #include <EEPROM.h>
+#ifdef PHZ_RAM_DIAGNOSTICS
+#include <malloc.h>
+#include <stdio.h>
+extern "C" char _heap_end[], *__brkval;
+#endif
 
 #include "OC_core.h"
 #include "OC_app_switcher.h"
@@ -608,6 +613,33 @@ static void RemoteControl(int sel) {
 
 static size_t cap_idx = 0;
 
+#ifdef PHZ_RAM_DIAGNOSTICS
+FLASHMEM static void ReportRAM2() {
+  static uint32_t last = 0;
+  const uint32_t now = millis();
+  if (cap_idx || now - last < 1000) return;
+  last = now;
+
+  const auto mi = mallinfo();
+  const int tail = _heap_end - __brkval;
+  char line[192];
+  const int len = snprintf(line, sizeof(line),
+    "RAM2 t=%lu free=%d used=%d allocator_free=%d tail=%d chunks=%d F32=%u/%d I16=%u/%d\n",
+    (unsigned long)now,
+    tail + mi.fordblks,
+    mi.uordblks, mi.fordblks, tail, mi.ordblks,
+    (unsigned)AudioMemoryUsage_F32(),
+    OC::AudioIO::F32_AUDIO_MEMORY,
+    (unsigned)AudioMemoryUsage(),
+    OC::AudioIO::AUDIO_MEMORY);
+
+  if (len > 0 && len < (int)sizeof(line)
+      && Serial.availableForWrite() >= len)
+    Serial.write((const uint8_t*)line, len);
+}
+#endif
+
+
 FLASHMEM __attribute__((noinline))
 void SerialHandler() {
   static bool unlocked = false;
@@ -962,6 +994,9 @@ FLASHMEM __attribute__((noinline)) void loop() {
     if (Serial) {
       SerialHandler();
       CaptureHandler();
+#ifdef PHZ_RAM_DIAGNOSTICS
+      ReportRAM2();
+#endif
     }
 
     // Take care of queued tasks from ISR - frequently!
