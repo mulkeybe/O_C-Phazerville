@@ -37,7 +37,9 @@ class AudioPlayResmp : public AudioStream, public newdigate::AudioEventResponder
 						
                     case evPause:
                         reader->stop();
-                        reader->reset();
+                        // Region playback resumes explicitly in the applet's mainloop.
+                        if (reader->hasPlaybackRegion()) reader->pauseRegion();
+                        else reader->reset();
                         break;
 
 					case evClose:
@@ -214,6 +216,21 @@ class AudioPlayResmp : public AudioStream, public newdigate::AudioEventResponder
             clearEvent();
             reader->retrigger();
             enableResponse();
+        }
+
+        uint32_t getFileFrames() const { return reader->getFileFrames(); }
+
+        bool playRegion(uint32_t start, uint32_t end, float rate) {
+            disableResponse();
+            reader->stop();
+            clearEvent();
+            const bool valid = reader->setPlaybackRegion(start, end);
+            if (valid) {
+                reader->setPlaybackRate(rate);
+                reader->retrigger();
+            }
+            enableResponse();
+            return valid && reader->isPlaying();
         }
 
         void update()

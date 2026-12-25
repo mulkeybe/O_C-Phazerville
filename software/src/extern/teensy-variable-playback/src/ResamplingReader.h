@@ -52,6 +52,7 @@ public:
             _bufferPosition1 = _header_offset + _loop_start;
         _file_size = 0;
         _file_samples = 0;
+        _regionEnd = 0;
     }
 
     // length is in samples
@@ -59,6 +60,7 @@ public:
     {
         _sourceBuffer = array;
         stop();
+        _regionEnd = 0;
 
         _header_offset = 0;
         _file_samples = length;
@@ -113,6 +115,7 @@ public:
     bool play(const char *filename, bool isWave, uint16_t numChannelsIfRaw = 0, bool startPaused = true)
     {
         close();
+        _regionEnd = 0; // full-file playback unless a region is explicitly selected
         _loadError = PlaybackLoadError::NoRam;
 
         if (!isWave) // if raw file, then hardcode the numChannels as per the parameter
@@ -442,10 +445,11 @@ public:
             _remainder -= static_cast<double>(delta);
             if (_loopType == looptype_none && !_useDualPlaybackHead) {
                 const int64_t next = int64_t(_bufferPosition1) + int64_t(delta) * _numChannels;
-                const uint32_t end = _samples_to_start(_file_samples);
-                if (next < int64_t(_header_offset) || next >= int64_t(end)) {
-                    _bufferPosition1 = next < int64_t(_header_offset)
-                        ? (_header_offset ? _header_offset - 1 : UINT32_MAX) : end;
+                const uint32_t start = _regionEnd ? _samples_to_start(_regionStart) : _header_offset;
+                const uint32_t end = _samples_to_start(_regionEnd ? _regionEnd : _file_samples);
+                if (next < int64_t(start) || next >= int64_t(end)) {
+                    _bufferPosition1 = next < int64_t(start)
+                        ? (start ? start - 1 : UINT32_MAX) : end;
                     return count;
                 }
                 _bufferPosition1 = uint32_t(next);
@@ -522,8 +526,9 @@ private:
     // read the sample value for given channel and store it at the location pointed to by the pointer 'value'
     bool readNextValue(int16_t *value, uint16_t channel) {
         if (!_useDualPlaybackHead && _loopType == looptype_none) {
-            if (_bufferPosition1 < _header_offset ||
-                _bufferPosition1 >= _samples_to_start(_file_samples))
+            const uint32_t start = _regionEnd ? _samples_to_start(_regionStart) : _header_offset;
+            const uint32_t end = _samples_to_start(_regionEnd ? _regionEnd : _file_samples);
+            if (_bufferPosition1 < start || _bufferPosition1 >= end)
                 return false;
         } else if (!_useDualPlaybackHead) {
             if (_playbackRate >= 0 ) {
@@ -789,6 +794,7 @@ public:
                     frame = _playback_start;
                     break;
             }
+            if (_regionEnd) frame = _playbackRate < 0.0 ? _regionEnd - 1 : _regionStart;
             if (frame >= _file_samples) frame = _file_samples - 1;
             _bufferPosition1 = _samples_to_start(frame);
         }
@@ -881,6 +887,20 @@ public:
     void setHeaderSizeInBytes(uint32_t headerSizeInBytes) {
         _header_offset = headerSizeInBytes / 2;
     }
+
+    // Region endpoints are sample frames, with an exclusive end. Set while stopped.
+    // Region playback uses the existing non-looping reader and buffer window.
+    bool setPlaybackRegion(uint32_t start, uint32_t end) {
+        if (!_file_samples || start >= end || end > _file_samples ||
+            _loopType != looptype_none || _useDualPlaybackHead) return false;
+        _regionStart = start;
+        _regionEnd = end;
+        return true;
+    }
+
+    uint32_t getFileFrames() const { return _file_samples; }
+    bool hasPlaybackRegion() const { return _regionEnd != 0; }
+    void pauseRegion() { _play_state = PAUSED; }
 
     void setBeatStart(uint16_t beatnum) {
         if (!beatnum || !(_tempo_bpm > 0.0f) || !_file_samples) {
@@ -1009,6 +1029,7 @@ protected:
     uint32_t _loop_start = 0;
     uint32_t _loop_finish = 0;
     uint32_t _file_samples = 0;
+    uint32_t _regionStart = 0, _regionEnd = 0;
     int _file_sample_rate = AUDIO_SAMPLE_RATE_EXACT;
     int16_t _numChannels = -1;
     char *_filename = nullptr;
@@ -1025,8 +1046,9 @@ protected:
     int16_t _getSourceBufferValue(int pos, int offset, uint16_t channel)
     {
         const int64_t index = int64_t(pos) + int64_t(offset) * _numChannels + channel;
-        if (index < int64_t(_header_offset) ||
-            index >= int64_t(_samples_to_start(_file_samples))) return 0;
+        const uint32_t start = _regionEnd ? _samples_to_start(_regionStart) : _header_offset;
+        const uint32_t end = _samples_to_start(_regionEnd ? _regionEnd : _file_samples);
+        if (index < int64_t(start) || index >= int64_t(end)) return 0;
         return getSourceBufferValue(index);
     }
 

@@ -33,6 +33,7 @@
 #include "VCAApplet.h"
 #include "WAVPlayerApplet.h"
 #include "OneShotPlayerApplet.h"
+#include "WavScanApplet.h"
 #include "HandSawApplet.h"
 // #include "FreeverbApplet.h"
 #include "SamverbApplet.h"
@@ -103,6 +104,7 @@ constexpr Registry mono_applets = Registry<HemisphereAudioApplet, NUM_SLOTS * 2
 #ifndef AUDIO_INTERFACE
     , DeclareFancyApplet<WavRecorderApplet>
 #endif
+    , DeclareFancyApplet<WavScanApplet>
 >{};
 
 constexpr Registry stereo_applets = Registry<HemisphereAudioApplet, NUM_SLOTS
@@ -128,6 +130,7 @@ constexpr Registry stereo_applets = Registry<HemisphereAudioApplet, NUM_SLOTS
   , DeclareFancyApplet<WavRecorderApplet>
 #endif
   , DeclareFancyApplet<LooperApplet>
+  , DeclareFancyApplet<WavScanApplet>
 >{};
 
 static constexpr auto mono_appletIds = mono_applets.getIds();
