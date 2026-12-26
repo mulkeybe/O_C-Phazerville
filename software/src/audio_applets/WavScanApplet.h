@@ -188,7 +188,7 @@ public:
     gfxEndCursor(cursor == SAMPLE_CV, true, sample_cv.InputName(), "FileCV");
 
     const bool playing = player.isPlaying();
-    gfxIcon(9, 23, playing ? PLAY_ICON : STOP_ICON);
+    gfxIcon(1, 23, playing ? PLAY_ICON : STOP_ICON);
 
     if (playing) {
       const uint32_t ms = player.positionMillis();
@@ -215,7 +215,7 @@ public:
     if (!reverse_cv.enabled()) gfxPixel(gfxGetPrintPosX()-1, 27);
     gfxEndCursor(cursor == REVERSE_CV, false, reverse_cv.InputName(), "DirTrig");
 
-    gfxStartCursor(0, 23);
+    gfxStartCursor(10, 23);
     gfxPrint(trigger_cv);
     if (!trigger_cv.enabled()) gfxPixel(gfxGetPrintPosX()-1, 27);
     gfxEndCursor(cursor == TRIGGER_CV, false, trigger_cv.InputName(), "PlayTrig");
@@ -223,20 +223,20 @@ public:
     const int start = StartPosition();
     const int length = RegionLength(start);
 
-    gfxIcon(9, 33, START_ICON);
-    gfxStartCursor(19, 33);
+    gfxIcon(1, 33, START_ICON);
+    gfxStartCursor(10, 33);
     PrintRegionValue(cursor == START_POS && EditMode() ? start_pos : start);
     gfxEndCursor(cursor == START_POS, "Start");
 
-    gfxIcon(34, 33, LENGTH_ICON);
-    gfxStartCursor(44, 33);
-    PrintRegionValue(cursor == LENGTH_POS && EditMode() ? length_pos : length);
+    gfxIcon(33, 33, LENGTH_ICON);
+    gfxStartCursor(42, 33);
+    PrintRegionValue(length);
     gfxEndCursor(cursor == LENGTH_POS, "Length");
     gfxStartCursor(56, 33);
     gfxPrint(length_cv);
     gfxEndCursor(cursor == LENGTH_CV, false, length_cv.InputName(), "Length CV");
 
-    gfxStartCursor(0, 33);
+    gfxStartCursor(23, 33);
     gfxPrint(start_cv);
     gfxEndCursor(cursor == START_CV, false, start_cv.InputName(), "Start CV");
 
@@ -407,7 +407,7 @@ protected:
 private:
   enum Cursor {
     FOLDER, SAMPLE, FILE_SH, SAMPLE_CV, TRIGGER_CV, REVERSE, REVERSE_CV,
-    START_CV, START_POS, LENGTH_POS, LENGTH_CV, ATTACK, RELEASE,
+    START_POS, START_CV, LENGTH_POS, LENGTH_CV, ATTACK, RELEASE,
     RATE, RATE_CV, TRIGGER_MODE, LOOP_MODE, LEVEL, LEVEL_CV, NUM_PARAMS
   };
   enum { RETRIG, GATE, TOGGLE };
