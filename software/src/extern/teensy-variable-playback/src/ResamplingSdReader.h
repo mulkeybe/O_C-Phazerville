@@ -67,10 +67,6 @@ public:
 					:(*_sourceBuffer)[index];
     }
 
-    bool readRegionCache(uint32_t firstWord, int16_t* data, size_t words) override {
-        return _sourceBuffer && _sourceBuffer->readRegionWords(firstWord, data, words);
-    }
-
     File open(char *filename) override {
         return _sd.open(filename);
     }
@@ -78,7 +74,6 @@ public:
     void close(void) override
     {
         stop();
-        releaseRegionCrossfade();
         _file_samples = 0;
 
         if (_sourceBuffer != nullptr) {

@@ -545,18 +545,6 @@ public:
         return match->buffer[i & ~buffer_mask];
     }
 
-    // Called only with playback stopped. The streaming buffers remain intact.
-    bool readRegionWords(uint32_t firstWord, int16_t* data, size_t words) {
-        const uint64_t offset = uint64_t(firstWord) * element_size;
-        const size_t bytes = words * element_size;
-        if (!data || !words || offset > UINT32_MAX ||
-            offset + bytes > _file.size()) return false;
-        if constexpr (std::is_void<decltype(_file.seek(uint32_t(offset)))>::value) {
-            _file.seek(uint32_t(offset));
-        } else if (!_file.seek(uint32_t(offset))) return false;
-        return _file.read(data, bytes) == int(bytes);
-    }
-
     // Reuse the allocated blocks when replacing an inactive SD file.
     // The old indices are invalid for the new file, even at the same offset.
     void detachFile() {

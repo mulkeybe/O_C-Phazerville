@@ -107,7 +107,6 @@ public:
         releasing = false;
         beginCrossfade(next, fade, false);
       } else {
-        lastUpdateMicros = 0;
         const uint32_t inFade = limitToHalf(fade, h.reader.regionDurationFrames(h.rate));
         if (trigger) {
           transportGain.set(0.0f, 1.0f, attack ? attack : inFade);
@@ -215,24 +214,6 @@ public:
     enableResponse();
   }
 
-  // IndexableFile returns zero for a missing streaming block. Expose this
-  // separately from the envelopes so SD underruns can be diagnosed.
-  bool loopMissed() { return missedLoop.exchange(false); }
-  bool updateLate() { return lateUpdate.exchange(false); }
-  bool blockAllocationFailed() { return audioBlockMiss.exchange(false); }
-
-  bool bufferUnderrun() {
-    AudioLock lock;
-    bool missed = false;
-    for (auto& h : heads) {
-      if (!h.loaded) continue;
-      const size_t misses = h.reader.getBufferSize();
-      missed |= misses != h.misses;
-      h.misses = misses;
-    }
-    return missed;
-  }
-
   void stop() {
     {
       AudioLock lock;
@@ -243,10 +224,6 @@ public:
       }
       transportGain.set(0.0f, 0.0f, 0);
       releasing = false;
-      missedLoop.store(false);
-      lateUpdate.store(false);
-      audioBlockMiss.store(false);
-      lastUpdateMicros = 0;
     }
     disableResponse();
     for (auto& h : heads) h.reader.stop();
@@ -263,19 +240,10 @@ public:
   }
 
   void update() override {
-    if (!isPlaying() && !transitioning()) {
-      lastUpdateMicros = 0;
-      return;
-    }
-    const uint32_t now = micros();
-    const uint32_t lateLimit = uint32_t(1.5f * AUDIO_BLOCK_SAMPLES * 1000000.0f / AUDIO_SAMPLE_RATE_EXACT);
-    if (lastUpdateMicros && uint32_t(now - lastUpdateMicros) > lateLimit)
-      lateUpdate.store(true);
-    lastUpdateMicros = now;
+    if (!isPlaying() && !transitioning()) return;
     audio_block_f32_t* left = allocate_f32();
     audio_block_f32_t* right = allocate_f32();
     if (!left || !right) {
-      audioBlockMiss.store(true);
       if (left) release(left);
       if (right) release(right);
       triggerEvent(0, this);
@@ -324,7 +292,6 @@ public:
             }
             // One-shot ending, or the next reader was not ready. Fade to
             // zero rather than cutting a nonzero sample at the region end.
-            if (mode != ONCE) missedLoop.store(true);
             foreground.gain.to(0.0f, remaining);
             foreground.retire = true;
           } else if (remaining - width < count) {
@@ -396,7 +363,6 @@ private:
     Ramp gain;
     int start = 0, length = 0;
     float rate = 1.0f;
-    size_t misses = 0;
     volatile bool active = false, prepared = false;
     bool retire = false, loaded = false, bounce = false, loopCaptured = false;
   };
@@ -411,8 +377,6 @@ private:
   std::atomic<float> baseRate{1.0f}, gainTarget{1.0f};
   std::atomic<uint32_t> fadeTarget{0};
   std::atomic<uint8_t> loopMode{ONCE};
-  std::atomic<bool> missedLoop{false}, lateUpdate{false}, audioBlockMiss{false};
-  uint32_t lastUpdateMicros = 0;
   float currentGain = 1.0f;
 
   static bool sameDirection(float a, float b) { return (a < 0.0f) == (b < 0.0f); }
@@ -467,7 +431,6 @@ private:
     h.reader.close();
     h.loaded = h.prepared = false;
     h.path[0] = '\0';
-    h.misses = 0;
   }
 
   bool open(Head& h, const char* path, bool preload = true) {
@@ -475,7 +438,6 @@ private:
     if (h.loaded && !strcmp(h.path, path)) return true;
     h.loaded = h.prepared = false;
     h.path[0] = '\0';
-    h.misses = 0;
     if (!h.reader.playRegionFile(path, preload)) {
       error = h.reader.getLoadError();
       return false;
@@ -509,7 +471,6 @@ private:
       return false;
     }
     h.reader.setPlaybackRate(rate);
-    h.reader.setRegionFadeFrames(0);
     h.reader.retrigger();
     if (!h.reader.isPlaying() && h.reader.getPreloadError() == LoadError::FileIO) {
       // Retry an incomplete initial SD window while the old head is still

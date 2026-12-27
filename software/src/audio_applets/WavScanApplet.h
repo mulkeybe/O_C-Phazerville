@@ -99,10 +99,6 @@ public:
       file_selection_dirty.store(true);
     }
     player.setLoopMode(loop_mode);
-    if (player.bufferUnderrun()) SetTimedLabel("SD Buf");
-    else if (player.updateLate()) SetTimedLabel("AUD Late");
-    else if (player.blockAllocationFailed()) SetTimedLabel("AUD Mem");
-    else if (player.loopMissed()) SetTimedLabel("XF Wait");
     // Consume the clocked voltage and its transport request together. The
     // control ISR must not publish a new trigger between these reads.
     Request req;
