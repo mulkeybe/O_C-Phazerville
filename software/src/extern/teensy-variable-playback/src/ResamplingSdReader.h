@@ -19,6 +19,7 @@ static constexpr size_t BUFFER_SIZE_SD = 2048;
 static constexpr size_t BUFFER_COUNT_SD = 7;
 
 class ResamplingSdReader : public ResamplingReader< IndexableSDFile<BUFFER_SIZE_SD, BUFFER_COUNT_SD>, File > {
+    using Buffer = IndexableSDFile<BUFFER_SIZE_SD, BUFFER_COUNT_SD>;
 public:
     ResamplingSdReader(SDClass &sd = SD) : 
         ResamplingReader(),
@@ -29,10 +30,45 @@ public:
     virtual ~ResamplingSdReader() {
     }
 
+    // A cold file change need not free and allocate the seven SD blocks.
+    // Only the inactive region head is allowed to use this entry point.
+    bool playRegionFile(const char* path, bool preload) {
+        stop();
+        reusableBuffer = _sourceBuffer;
+        _sourceBuffer = nullptr;
+        if (reusableBuffer) reusableBuffer->detachFile();
+        const bool ok = play(path, true, 0, true, preload);
+        // If the name allocation failed before createSourceBuffer() could
+        // take ownership, release the old cache and try the normal path.
+        const bool retry = !ok && reusableBuffer && getLoadError() == PlaybackLoadError::NoRam;
+        delete reusableBuffer;
+        reusableBuffer = nullptr;
+        return retry ? play(path, true, 0, true, preload) : ok;
+    }
+
+    // Used only while preparing an inactive region reader.
+    void setLoadProgress(void (*callback)(void*), void* context) {
+        _loadProgress = callback;
+        _loadContext = context;
+        if (_sourceBuffer) _sourceBuffer->setPreloadProgress(callback, context);
+    }
+
+    void fileLoadProgress() override {
+        if (_loadProgress) _loadProgress(_loadContext);
+    }
+
+    PlaybackLoadError getPreloadError() const {
+        return _sourceBuffer ? _sourceBuffer->getPreloadError() : PlaybackLoadError::FileIO;
+    }
+
     int16_t getSourceBufferValue(long index) override {
         return (_sourceBuffer == nullptr)
 					?0
 					:(*_sourceBuffer)[index];
+    }
+
+    bool readRegionCache(uint32_t firstWord, int16_t* data, size_t words) override {
+        return _sourceBuffer && _sourceBuffer->readRegionWords(firstWord, data, words);
     }
 
     File open(char *filename) override {
@@ -42,6 +78,7 @@ public:
     void close(void) override
     {
         stop();
+        releaseRegionCrossfade();
         _file_samples = 0;
 
         if (_sourceBuffer != nullptr) {
@@ -80,19 +117,31 @@ public:
 
     IndexableSDFile<BUFFER_SIZE_SD, BUFFER_COUNT_SD>* createSourceBuffer() override {
         File f = open(_filename);
-        using Buffer = IndexableSDFile<BUFFER_SIZE_SD, BUFFER_COUNT_SD>;
         if (!playbackRAM2Available(sizeof(Buffer))) return nullptr;
-        return new (std::nothrow) Buffer(_filename, _sd, f);
+        auto* buffer = new (std::nothrow) Buffer(_filename, _sd, f);
+        if (buffer) buffer->setPreloadProgress(_loadProgress, _loadContext);
+        return buffer;
     }
 
     IndexableSDFile<BUFFER_SIZE_SD, BUFFER_COUNT_SD>* createSourceBuffer(File& file) override {
-        using Buffer = IndexableSDFile<BUFFER_SIZE_SD, BUFFER_COUNT_SD>;
+        if (reusableBuffer) {
+            Buffer* buffer = reusableBuffer;
+            reusableBuffer = nullptr;
+            buffer->attachFile(file);
+            buffer->setPreloadProgress(_loadProgress, _loadContext);
+            return buffer;
+        }
         if (!playbackRAM2Available(sizeof(Buffer))) return nullptr;
-        return new (std::nothrow) Buffer(_filename, _sd, file);
+        auto* buffer = new (std::nothrow) Buffer(_filename, _sd, file);
+        if (buffer) buffer->setPreloadProgress(_loadProgress, _loadContext);
+        return buffer;
     }
 
 protected:    
+     Buffer* reusableBuffer = nullptr;
      SDClass &_sd;
+     void (*_loadProgress)(void*) = nullptr;
+     void* _loadContext = nullptr;
 };
 
 }

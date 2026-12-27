@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <array>
 #include "PlaybackMemory.h"
+#include "PlaybackCriticalSection.h"
 #include "PlaybackLoadError.h"
 #include <algorithm> // to get std::reverse
 #include <new>
@@ -95,6 +96,13 @@ public:
 	size_t getBufferCount(void) {return MAX_NUM_BUFFERS; }
 	
 	
+    // Optional foreground-only callback after an individual preload read.
+    // Streaming (allocate=false) never calls this, avoiding recursive IO.
+    void setPreloadProgress(void (*callback)(void*), void* context) {
+        _preloadProgress = callback;
+        _preloadContext = context;
+    }
+
 	/**
 	 * Function to reload unused buffer.
 	 *
@@ -228,8 +236,7 @@ public:
 				// Mustn't be interrupted by audio update.
 				// A quick vector shuffle won't leave updates
 				// disabled for too long, so this is OK.
-				bool intEnabled = NVIC_IS_ENABLED(IRQ_SOFTWARE) != 0; 
-				AudioNoInterrupts(); // ===============================================
+				PlaybackCriticalSection lock;
 				switch (bufferAction)
 				{
 					case reverseBuffer: // reverse the order
@@ -245,8 +252,7 @@ public:
 						break;
 				}
 								
-				if (intEnabled)
-					AudioInterrupts(); // ===============================================
+
 			}
 //			else
 	
@@ -262,12 +268,9 @@ public:
 	
 	void resetStatus(void) 
 	{
-		bool intEnabled = NVIC_IS_ENABLED(IRQ_SOFTWARE) != 0; 
-		AudioNoInterrupts(); // ===============================================
+		PlaybackCriticalSection lock;
 		for (size_t n = 0; n < _buffer_count; ++n)
 			_buffers[n]->status = loaded;
-		if (intEnabled)
-			AudioInterrupts(); // ===============================================
 	}
 	
 	void getStatus(char* buf)
@@ -368,10 +371,10 @@ public:
 					  uint32_t i)				//!< index of first sample
 	{		
         // Invalidate the slot before SD I/O.
-        bool intEnabled = NVIC_IS_ENABLED(IRQ_SOFTWARE) != 0;
-        AudioNoInterrupts();
-        buf->buffer_size = 0;
-        if (intEnabled) AudioInterrupts();
+        {
+            PlaybackCriticalSection lock;
+            buf->buffer_size = 0;
+        }
 
         if (!buf->buffer) return 0;
         const uint64_t seekPos = uint64_t(i & buffer_mask) * element_size;
@@ -390,12 +393,12 @@ public:
             ? size_t(fileSize - seekPos) : capacity;
         if (bytesRead <= 0 || size_t(bytesRead) != expected) return 0;
 
-        intEnabled = NVIC_IS_ENABLED(IRQ_SOFTWARE) != 0;
-        AudioNoInterrupts();
-        buf->index = i >> buffer_to_index_shift;
-        buf->buffer_size = bytesRead;
-        buf->status = loaded;
-        if (intEnabled) AudioInterrupts();
+        {
+            PlaybackCriticalSection lock;
+            buf->index = i >> buffer_to_index_shift;
+            buf->buffer_size = bytesRead;
+            buf->status = loaded;
+        }
         return bytesRead;
 	}
 	
@@ -405,15 +408,14 @@ public:
         auto* buf = &_buffer_storage[_buffer_count];
         if (!buf->allocate(BUFFER_SIZE, psram)) return nullptr;
 
-        const bool intEnabled = NVIC_IS_ENABLED(IRQ_SOFTWARE) != 0;
-        AudioNoInterrupts();
+        PlaybackCriticalSection lock;
         _buffers[_buffer_count++] = buf;
-        if (intEnabled) AudioInterrupts();
         return buf;
     }
 
     // Retain cached blocks on both sides of the playhead.
-    size_t fillWindow(uint32_t position, bool forwards, bool allocate, bool psram)
+    size_t fillWindow(uint32_t position, bool forwards, bool allocate, bool psram,
+                      bool requireComplete = false)
     {
         const uint64_t words = _file.size() / element_size;
         if (!words || uint64_t(position) >= words) return 0;
@@ -462,7 +464,11 @@ public:
             const size_t valid = match ? size_t(match->buffer_size) :
                 victim ? loadBuffer(victim, block << buffer_to_index_shift) : 0;
 
-            if (n == 0 && !valid) return 0;
+            if (allocate && !match && victim && _preloadProgress)
+                _preloadProgress(_preloadContext);
+            // A standby head must not start with a missing block in the
+            // initial window. Leave successful reads cached for a retry.
+            if (!valid && (n == 0 || requireComplete)) return 0;
             total += valid;
         }
         return total;
@@ -473,13 +479,14 @@ public:
 	 */
 	size_t preLoadBuffers(int i, 				//!< first sample number to load
 						 bool bufInPSRAM,		//!< true if we want to use PSRAM to buffer audio
-						 bool forwards = true) 	//!< true if playback is forwards (at the start)
+						 bool forwards = true,
+                         bool requireComplete = false) //!< require every allocated block
 	{
         _preloadError = PlaybackLoadError::FileIO;
         if (_loop_type == looptype_none) {
             if (i < 0) return 0;
             prevPlaybackRate = forwards ? 1.0f : -1.0f;
-            const size_t total = fillWindow(uint32_t(i), forwards, true, bufInPSRAM);
+            const size_t total = fillWindow(uint32_t(i), forwards, true, bufInPSRAM, requireComplete);
             if (total) _preloadError = PlaybackLoadError::None;
             return total;
         }
@@ -538,6 +545,35 @@ public:
         return match->buffer[i & ~buffer_mask];
     }
 
+    // Called only with playback stopped. The streaming buffers remain intact.
+    bool readRegionWords(uint32_t firstWord, int16_t* data, size_t words) {
+        const uint64_t offset = uint64_t(firstWord) * element_size;
+        const size_t bytes = words * element_size;
+        if (!data || !words || offset > UINT32_MAX ||
+            offset + bytes > _file.size()) return false;
+        if constexpr (std::is_void<decltype(_file.seek(uint32_t(offset)))>::value) {
+            _file.seek(uint32_t(offset));
+        } else if (!_file.seek(uint32_t(offset))) return false;
+        return _file.read(data, bytes) == int(bytes);
+    }
+
+    // Reuse the allocated blocks when replacing an inactive SD file.
+    // The old indices are invalid for the new file, even at the same offset.
+    void detachFile() {
+        if (_file) _file.close();
+        for (size_t i = 0; i < _buffer_count; ++i) {
+            auto* buf = _buffers[i];
+            buf->buffer_size = 0;
+            buf->index = 0;
+            buf->status = constructed;
+        }
+        fails = 0;
+        prevPlaybackRate = 0.0f;
+        _preloadError = PlaybackLoadError::FileIO;
+    }
+
+    void attachFile(TFile& file) { _file = file; }
+
     void close() {
 		// close file if open
         if (_file.available()) {
@@ -571,6 +607,8 @@ protected:
     std::array<indexedbuffer*, MAX_NUM_BUFFERS> _buffers{};
     size_t _buffer_count = 0;
     PlaybackLoadError _preloadError = PlaybackLoadError::FileIO;
+    void (*_preloadProgress)(void*) = nullptr;
+    void* _preloadContext = nullptr;
 
 	// search vector of buffers for the one with a 
 	// specific sample (set) in it.

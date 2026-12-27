@@ -3,9 +3,12 @@
 
 #include <Arduino.h>
 #include <cstdint>
+#include <atomic>
+#include "RegionFade.h"
 #include "loop_type.h"
 #include "PlaybackMemory.h"
 #include "PlaybackLoadError.h"
+#include "PlaybackCriticalSection.h"
 #include <type_traits>
 #include "interpolation.h"
 #include "waveheaderparser.h"
@@ -29,7 +32,8 @@ public:
 
     ResamplingReader() {
     }
-    virtual ~ResamplingReader() {       
+    virtual ~ResamplingReader() {
+        releaseRegionCrossfade();
     }
 
     virtual TFile open(char *filename) = 0;
@@ -38,9 +42,13 @@ public:
     virtual int16_t getSourceBufferValue(long index) = 0;
     virtual void close(void) = 0;
     virtual void retrig_process(void) { };
+    virtual bool readRegionCache(uint32_t, int16_t*, size_t) { return false; }
+    virtual void fileLoadProgress() {}
+
 
     void begin(void) 
     {
+        releaseRegionCrossfade();
         if (_interpolationType != ResampleInterpolationType::resampleinterpolation_none) {
             initializeInterpolationPoints();
         }
@@ -60,6 +68,7 @@ public:
     {
         _sourceBuffer = array;
         stop();
+        releaseRegionCrossfade();
         _regionEnd = 0;
 
         _header_offset = 0;
@@ -112,7 +121,7 @@ public:
 
     PlaybackLoadError getLoadError() const { return _loadError; }
 
-    bool play(const char *filename, bool isWave, uint16_t numChannelsIfRaw = 0, bool startPaused = true)
+    bool play(const char *filename, bool isWave, uint16_t numChannelsIfRaw = 0, bool startPaused = true, bool preload = true)
     {
         close();
         _regionEnd = 0; // full-file playback unless a region is explicitly selected
@@ -132,6 +141,7 @@ public:
         memcpy(_filename, filename, bytes);
 
         TFile file = open(_filename);
+        fileLoadProgress();
 		
         if (!file) {
             _loadError = PlaybackLoadError::NoFile;
@@ -159,8 +169,9 @@ public:
             } else if (!file.seek(offset)) {
                 return PlaybackLoadError::FileIO;
             }
-            return file.read(buf, count) == int(count)
-                ? PlaybackLoadError::None : PlaybackLoadError::FileIO;
+            const bool ok = file.read(buf, count) == int(count);
+            fileLoadProgress();
+            return ok ? PlaybackLoadError::None : PlaybackLoadError::FileIO;
         };
 
         if (isWave) {
@@ -210,6 +221,7 @@ public:
                   size_t sz = 512;
                   char id3buf[sz];
                   sz = file.read(id3buf, chunkSize > sz ? sz : chunkSize);
+                  fileLoadProgress();
                   uint16_t tempo = WaveHeaderParser::getBPMfromID3(id3buf, sz);
                   if (tempo) _tempo_bpm = tempo;
                 } else if (
@@ -221,6 +233,7 @@ public:
                   //Serial.printf("Found 'acid' chunk, size=%u\n", chunkSize);
                   // acid chunk should always be 24 bytes, excluding 8-byte header
                   bytesRead = file.read(buffer, 24);
+                  fileLoadProgress();
                   if (24 == bytesRead) {
                     float tempo = WaveHeaderParser::getBPMfromAcid(buffer);
                     if (tempo) _tempo_bpm = tempo;
@@ -246,6 +259,7 @@ public:
               do {
                 file.seek(afterData);
                 bytesRead = file.read(buffer, 8);
+                fileLoadProgress();
                 if (bytesRead != 8) break;
 
                 if (    buffer[0] == 'i'
@@ -257,6 +271,7 @@ public:
                   size_t sz = 512;
                   char id3buf[sz];
                   sz = file.read(id3buf, chunkSize > sz ? sz : chunkSize);
+                  fileLoadProgress();
                   uint16_t tempo = WaveHeaderParser::getBPMfromID3(id3buf, sz);
                   if (tempo) _tempo_bpm = tempo;
 
@@ -300,11 +315,15 @@ public:
         setLoopType(_loopType);
         setLoopStart(/*_samples_to_start*/(_loop_start));
         setLoopFinish(/*_samples_to_start*/(_loop_finish));
-        reset(); // sets _bufferPosition1 ready for playback
-        if (_play_state != PAUSED) {
-            _loadError = _sourceBuffer->getPreloadError();
-            close();
-            return false;
+        // Region players can defer the initial preload until the target
+        // region is selected, avoiding a redundant read from file start.
+        if (preload || !startPaused) {
+            reset();
+            if (_play_state != PAUSED) {
+                _loadError = _sourceBuffer->getPreloadError();
+                close();
+                return false;
+            }
         }
 
         _loadError = PlaybackLoadError::None;
@@ -320,7 +339,22 @@ public:
 	size_t getBufferSize(void) { return _sourceBuffer?_sourceBuffer->getBufferSize():-1; }
 	void resetStatus(void) { if (_sourceBuffer) _sourceBuffer->resetStatus(); }
 	void getStatus(char* buf) { if (_sourceBuffer) _sourceBuffer->getStatus(buf); }
-	void triggerReload(void) { if (_sourceBuffer) _sourceBuffer->triggerReload(_playbackRate, _bufferPosition1); }
+    void triggerReload(void) {
+        // A complete cached region needs no SD reads while repeating.
+        if (_regionCacheFrames && _regionCacheFrames == _regionEnd - _regionStart) return;
+        if (_sourceBuffer) {
+            float rate;
+            uint32_t position;
+            {
+                // The audio ISR advances these together; on a 32-bit MCU
+                // the double playback rate must not be read in two epochs.
+                PlaybackCriticalSection lock;
+                rate = float(_playbackRate);
+                position = _bufferPosition1;
+            }
+            _sourceBuffer->triggerReload(rate, position);
+        }
+    }
 
     bool playRaw(const char *filename, uint16_t numChannelsIfRaw){
         return play(filename, false, numChannelsIfRaw);
@@ -352,6 +386,8 @@ public:
 
     unsigned int read(void **buf, uint16_t nsamples) {
         if (PLAYING != _play_state) return 0;
+        if (_streamRegion && _regionEnd) return readStreamingRegion(buf, nsamples);
+        if (_regionCacheFrames) return readCrossfadedRegion(buf, nsamples);
 
         // Consume speed changes at the audio block boundary.
         if (_loopType == looptype_none && !_useDualPlaybackHead) {
@@ -372,6 +408,8 @@ public:
             index[channel] = (int16_t*)buf[channel];
         }
 
+        const uint32_t fadeFrames = _regionEnd ? _regionFadeFrames.load() : 0;
+        const bool regionFadesActive = _regionEnd && (fadeFrames || _regionFadeOut.load());
         while (count < nsamples) 
 		{
 			// only needs doing once per sample, not repeatedly for every channel
@@ -438,6 +476,23 @@ public:
 				}
 			}		
 			
+            // Region fades are shared by all channels and evaluated per output frame.
+            if (regionFadesActive) {
+                float gain = 1.0f;
+                if (fadeFrames) {
+                    const double position = double(_bufferPosition1 - _samples_to_start(_regionStart)) / _numChannels + _remainder;
+                    gain = regionBoundaryGain(position, _regionEnd - _regionStart, _playbackRate, fadeFrames);
+                }
+                const uint32_t down = _regionFadeOut.load();
+                if (down) {
+                    gain *= regionTransitionGain(down);
+                    if (down & 0xffffu) _regionFadeOut.fetch_sub(1);
+                }
+                if (gain < 1.0f)
+                    for (int ch = 0; ch < _numChannels; ++ch)
+                        index[ch][-1] = int16_t(index[ch][-1] * gain);
+            }
+
 			// All channels done: step buffer positions on
             _remainder += _playbackRate;
 
@@ -448,6 +503,10 @@ public:
                 const uint32_t start = _regionEnd ? _samples_to_start(_regionStart) : _header_offset;
                 const uint32_t end = _samples_to_start(_regionEnd ? _regionEnd : _file_samples);
                 if (next < int64_t(start) || next >= int64_t(end)) {
+                    // A fast or fractional rate can step over the endpoint;
+                    // stop on a zero sample rather than a nonzero fade tail.
+                    if (fadeFrames && _regionEnd && _regionEnd - _regionStart >= 3)
+                        for (int ch = 0; ch < _numChannels; ++ch) index[ch][-1] = 0;
                     _bufferPosition1 = next < int64_t(start)
                         ? (start ? start - 1 : UINT32_MAX) : end;
                     return count;
@@ -467,7 +526,198 @@ public:
         return count;
     }
 
-private:	
+private:
+    // Independent interpolation for both heads, using the immutable edge cache
+    // wherever possible. No file access or allocation occurs in the audio ISR.
+    int16_t regionSample(int64_t frame, int channel) {
+        if (frame < 0) frame = 0;
+        const uint32_t length = _regionEnd - _regionStart;
+        if (frame >= int64_t(length)) frame = length - 1;
+        const uint32_t fileFrame = _regionStart + uint32_t(frame);
+        if (fileFrame >= _regionCacheStart && fileFrame - _regionCacheStart < _regionCacheFrames)
+            return _regionCache[(fileFrame - _regionCacheStart) * _numChannels + channel];
+        return getSourceBufferValue(_samples_to_start(fileFrame) + channel);
+    }
+
+    float regionInterpolated(double pos, int channel) {
+        const int64_t frame = int64_t(floor(pos));
+        const float f = pos - double(frame);
+        const int16_t b = regionSample(frame, channel);
+        if (!f || _interpolationType == resampleinterpolation_none) return b;
+        const int16_t c = regionSample(frame + 1, channel);
+        if (_interpolationType == resampleinterpolation_linear) return b + f * (c - b);
+        return fastinterpolate(regionSample(frame - 1, channel), b, c,
+                               regionSample(frame + 2, channel), 1.0f + f);
+    }
+
+    // A single fractional playback head. The F32 region player owns all
+    // envelopes and transitions; this reader only supplies bounded samples.
+    unsigned int readStreamingRegion(void **buf, uint16_t nsamples) {
+        _playbackRate = _requestedRate;
+        const uint32_t length = _regionEnd - _regionStart;
+        unsigned int count = 0;
+        for (; count < nsamples && _regionPosition >= 0.0 &&
+               _regionPosition < length; ++count) {
+            for (int ch = 0; ch < _numChannels; ++ch)
+                static_cast<int16_t*>(buf[ch])[count] =
+                    int16_t(regionInterpolated(_regionPosition, ch));
+            _regionPosition += _playbackRate;
+        }
+        if (_regionPosition < 0.0)
+            _bufferPosition1 = _samples_to_start(_regionStart) - 1;
+        else if (_regionPosition >= length)
+            _bufferPosition1 = _samples_to_start(_regionEnd);
+        else
+            _bufferPosition1 = _samples_to_start(_regionStart + uint32_t(_regionPosition));
+        return count;
+    }
+
+    unsigned int readCrossfadedRegion(void **buf, uint16_t nsamples) {
+        const uint32_t length = _regionEnd - _regionStart;
+        // Keep the two heads at the captured rate until their overlap ends.
+        _playbackRate = _regionRetrigRemaining ? _regionRetrigRate : _requestedRate;
+        const double speed = fabs(_playbackRate);
+        const bool reverse = _playbackRate < 0.0 || (!speed && _lastDirection < 0);
+        const int direction = reverse ? -1 : 1;
+        const uint32_t fade = _regionFadeFrames.load();
+        const double fadeWidth = fmin(double(fade) * speed, (length - 1) * 0.5);
+        const bool directionChanged = _lastDirection && direction != _lastDirection;
+        if (directionChanged) {
+            _regionOverlap = 0.0;
+            _regionInSeam = false;
+            for (int ch = 0; ch < _numChannels; ++ch) _regionSlewFrom[ch] = _regionLast[ch];
+            _regionSlew = _regionSlewTotal = uint32_t(AUDIO_SAMPLE_RATE_EXACT * 0.002f);
+        }
+        _lastDirection = direction;
+        // Leave at least 2048 source frames cached after the overlap in
+        // long files, giving the SD reload event time to catch up.
+        const uint32_t usable = _regionCacheFrames == length
+            ? _regionCacheFrames : _regionCacheFrames - 2048;
+        const double width = fmin(fadeWidth, usable > 2 ? usable - 2.0 : 0.0);
+        const bool repeat = _regionRepeat.load() && fade && reverse == _regionCacheReverse &&
+            width >= speed * 2.0 && width >= 2.0;
+        unsigned int count = 0;
+        for (; count < nsamples; ++count) {
+            const double travel = reverse ? length - 1.0 - _regionPosition : _regionPosition;
+            if (_regionRetrigRemaining) {
+                // The outgoing head stays on the SD window. The incoming head
+                // is entirely in the edge cache until the overlap has ended.
+                const float t = float(_regionRetrigTotal - _regionRetrigRemaining) /
+                                float(_regionRetrigTotal - 1);
+                const float mix = t * t * (3.0f - 2.0f * t);
+                float gain = 1.0f;
+                if (fadeWidth > 0.0 && !_regionRetrigHold) {
+                    if (_regionFirstPass)
+                        gain = float(fmax(0.0, fmin(1.0, travel / fadeWidth)));
+                    if (!repeat)
+                        gain = fmin(gain, float(fmax(0.0, fmin(1.0, (length - travel - speed) / fadeWidth))));
+                }
+                const uint32_t down = _regionFadeOut.load();
+                if (down & 0xffffu) _regionFadeOut.fetch_sub(1);
+                for (int ch = 0; ch < _numChannels; ++ch) {
+                    const float old = _regionRetrigHold ? _regionRetrigFrom[ch]
+                        : regionInterpolated(_regionPosition, ch) * gain;
+                    const float incoming = regionInterpolated(_regionRetrigPosition, ch);
+                    float y = (old + mix * (incoming - old)) * regionTransitionGain(down);
+                    // Match the last rendered frame at the retrigger boundary,
+                    // then remove the correction while both heads keep moving.
+                    if (_regionRetrigRemaining == _regionRetrigTotal)
+                        _regionRetrigCorrection[ch] = float(_regionLast[ch]) - y;
+                    const float correction = fmax(0.0f, 1.0f -
+                        float(_regionRetrigTotal - _regionRetrigRemaining) /
+                        float(_regionRetrigCorrectionFrames));
+                    y += correction * correction * _regionRetrigCorrection[ch];
+                    y = fmax(-32768.0f, fmin(32767.0f, y));
+                    _regionLast[ch] = static_cast<int16_t>(y);
+                    static_cast<int16_t*>(buf[ch])[count] = _regionLast[ch];
+                }
+                if (!_regionRetrigHold)
+                    _regionPosition += direction * speed;
+                _regionRetrigPosition += direction * speed;
+                if (!--_regionRetrigRemaining) {
+                    _regionPosition = _regionRetrigPosition;
+                    _regionFirstPass = false;
+                }
+                continue;
+            }
+            if (travel >= length || travel < -1.0) break;
+
+            if (!_regionInSeam && repeat && travel >= length - width) {
+                _regionOverlap = width;
+                _regionInSeam = true;
+            }
+            const double incoming = travel - (length - _regionOverlap);
+            const float t = _regionInSeam
+                ? float(fmax(0.0, fmin(1.0, incoming / _regionOverlap))) : 0.0f;
+            // Complementary smoothstep weights: no gain dip or boost for
+            // correlated material, and zero slope at either end.
+            const float mix = t * t * (3.0f - 2.0f * t);
+            float gain = 1.0f;
+            if (fadeWidth > 0.0) {
+                if (_regionFirstPass)
+                    gain = float(fmax(0.0, fmin(1.0, travel / fadeWidth)));
+                if (!_regionInSeam && !repeat)
+                    gain = fmin(gain, float(fmax(0.0, fmin(1.0, (length - travel - speed) / fadeWidth))));
+            }
+            const uint32_t down = _regionFadeOut.load();
+            if (down) {
+                gain *= regionTransitionGain(down);
+                if (down & 0xffffu) _regionFadeOut.fetch_sub(1);
+            }
+            if (_regionExit)
+                gain *= float(_regionExit - 1) / float(_regionExitTotal - 1);
+            for (int ch = 0; ch < _numChannels; ++ch) {
+                float y = regionInterpolated(_regionPosition, ch);
+                if (_regionInSeam) {
+                    const double head = reverse ? length - 1.0 - incoming : incoming;
+                    y += mix * (regionInterpolated(head, ch) - y);
+                }
+                y *= gain;
+                if (_regionSlew && !_regionExit && !down)
+                    y += float(_regionSlew - 1) / float(_regionSlewTotal - 1) * (_regionSlewFrom[ch] - y);
+                if ((fade || _regionExit) && !_regionInSeam && travel + speed >= length) y = 0.0f;
+                if (y > 32767.0f) y = 32767.0f;
+                if (y < -32768.0f) y = -32768.0f;
+                _regionLast[ch] = static_cast<int16_t>(y);
+                static_cast<int16_t*>(buf[ch])[count] = _regionLast[ch];
+            }
+            if (_regionSlew) --_regionSlew;
+            if (_regionExit && !--_regionExit) {
+                _regionPosition = reverse ? -1.0 : length;
+                ++count;
+                break;
+            }
+
+            double next = travel + speed;
+            if (next >= length && _regionInSeam) {
+                const double period = length - _regionOverlap;
+                // A sudden high rate may skip more than one very short loop.
+                next = _regionOverlap + fmod(next - length, period);
+                _regionOverlap = 0.0;
+                _regionInSeam = false;
+                _regionFirstPass = false;
+                if (!_regionRepeat.load()) {
+                    // An edit may arrive during an overlap. Finish that
+                    // overlap, then fade out quickly and let WavScan reselect.
+                    _regionExit = _regionExitTotal = uint32_t(AUDIO_SAMPLE_RATE_EXACT * 0.002f);
+                }
+            }
+            _regionPosition = reverse ? length - 1.0 - next : next;
+            if (next >= length) {
+                ++count;
+                break;
+            }
+        }
+        // Publish the primary head to the existing SD reload and UI code.
+        if (_regionPosition < -0.999999)
+            _bufferPosition1 = _samples_to_start(_regionStart) - 1;
+        else if (_regionPosition >= length)
+            _bufferPosition1 = _samples_to_start(_regionEnd);
+        else
+            _bufferPosition1 = _samples_to_start(_regionStart + uint32_t(fmax(0.0, _regionPosition)));
+        return count;
+    }
+
 	void _updateCrossfade(void)
 	{           
 		if (_playbackRate >= 0.0) {
@@ -763,7 +1013,8 @@ public:
     }
     bool reload(void) {
         if (nullptr != _sourceBuffer)
-          return _sourceBuffer->preLoadBuffers(_bufferPosition1, _bufferInPSRAM, _playbackRate >= 0.0f);
+          return _sourceBuffer->preLoadBuffers(_bufferPosition1, _bufferInPSRAM,
+                                               _playbackRate >= 0.0f, _streamRegion);
         return false;
     }
     void reset(void) {
@@ -831,6 +1082,9 @@ public:
 			}
         }
 
+        if (_streamRegion && _regionEnd)
+            _regionPosition = _playbackRate < 0.0 ? _regionEnd - _regionStart - 1.0 : 0.0;
+
         if (reload())
             _play_state = PAUSED;
 
@@ -895,11 +1149,130 @@ public:
             _loopType != looptype_none || _useDualPlaybackHead) return false;
         _regionStart = start;
         _regionEnd = end;
+        _regionFadeOut.store(0);
         return true;
     }
 
+    // Cache the incoming edge once while stopped. Only SD readers opt in.
+    // Repeat and retrigger share this cache; a failure uses the regular fades.
+    void prepareRegionCrossfade(bool enable, bool repeat = true) {
+        releaseRegionCrossfade();
+        if (!enable || !_regionEnd || !_regionFadeFrames.load() ||
+            _numChannels <= 0 || size_t(_numChannels) > MAX_CHANNELS) return;
+        const uint32_t length = _regionEnd - _regionStart;
+        if (length < 4) return;
+        const uint32_t frames = length < 4096 ? length : 4096;
+        const size_t words = size_t(frames) * _numChannels;
+        if (!playbackRAM2Available(words * sizeof(int16_t))) return;
+        _regionCache = new (std::nothrow) int16_t[words];
+        if (!_regionCache) return;
+        _regionCacheReverse = _requestedRate < 0.0;
+        _regionCacheStart = _regionCacheReverse ? _regionEnd - frames : _regionStart;
+        if (!readRegionCache(_samples_to_start(_regionCacheStart), _regionCache, words)) {
+            releaseRegionCrossfade();
+            return;
+        }
+        _regionCacheFrames = frames;
+        _regionPosition = _regionCacheReverse ? length - 1.0 : 0.0;
+        _regionRepeat.store(repeat);
+    }
+
+    void releaseRegionCrossfade() {
+        delete[] _regionCache;
+        _regionCache = nullptr;
+        _regionCacheFrames = 0;
+        _regionRepeat.store(false);
+        _regionInSeam = false;
+        _regionOverlap = 0.0;
+        _regionFirstPass = true;
+        _regionExit = _regionSlew = _regionRetrigRemaining = 0;
+        for (size_t ch = 0; ch < MAX_CHANNELS; ++ch) _regionLast[ch] = 0;
+    }
+
+    // Called with the audio update interrupt suspended. No SD access,
+    // allocation or waiting: the incoming head is already cached.
+    bool crossfadeRegionRetrigger(float rate, uint32_t frames) {
+        if (!_regionCacheFrames || !isPlaying() || !_regionFadeFrames.load() ||
+            _regionFadeOut.load() || !isfinite(rate) || rate == 0.0f) return false;
+        const bool reverse = rate < 0.0f;
+        if (reverse != _regionCacheReverse || (reverse ? _lastDirection > 0 : _lastDirection < 0))
+            return false;
+
+        const uint32_t length = _regionEnd - _regionStart;
+        const double speed = fabs(rate);
+        const double travel = reverse ? length - 1.0 - _regionPosition : _regionPosition;
+        if (travel < 0.0 || travel >= length) return false;
+        const uint32_t usable = _regionCacheFrames == length
+            ? _regionCacheFrames : _regionCacheFrames - 2048;
+        if (usable <= 2) return false;
+        // Same cache safety margin as the loop seam. Never run the new head
+        // past the cached edge, even at high rates or in a short region.
+        frames = uint32_t(fmin(double(frames),
+            fmin((length - 1) * 0.5, usable - 2.0) / speed));
+        if (frames < 2) return false;
+
+        // An interrupted overlap cannot be represented by a single old head.
+        // Start from the last audible frame instead of jumping to either head.
+        _regionRetrigHold = _regionRetrigRemaining || _regionInSeam ||
+                            _regionSlew || _regionExit || length - travel < 2.0 * speed;
+        if (_regionRetrigHold) {
+            for (int ch = 0; ch < _numChannels; ++ch)
+                _regionRetrigFrom[ch] = _regionLast[ch];
+        } else {
+            frames = uint32_t(fmin(double(frames), ceil((length - travel) / speed)));
+        }
+
+        _regionRetrigCorrectionFrames = frames - 1;
+        const uint32_t correctionLimit = uint32_t(AUDIO_SAMPLE_RATE_EXACT * 0.002f);
+        if (_regionRetrigCorrectionFrames > correctionLimit)
+            _regionRetrigCorrectionFrames = correctionLimit;
+        _regionRetrigRate = rate;
+        _regionRetrigPosition = reverse ? length - 1.0 : 0.0;
+        _regionRetrigTotal = _regionRetrigRemaining = frames;
+        _regionInSeam = false;
+        _regionOverlap = 0.0;
+        _regionSlew = _regionExit = 0;
+        return true;
+    }
+
+    void setRegionRepeatEnabled(bool enabled) { _regionRepeat.store(enabled); }
+    bool hasRegionCrossfade() const { return _regionCacheFrames != 0; }
+
     uint32_t getFileFrames() const { return _file_samples; }
+    // Opt in while stopped. No cache, no reader-side gain or loop seam.
+    void setStreamingRegion(bool enabled) { _streamRegion = enabled; }
+
+    uint32_t remainingRegionFrames(float rate) const {
+        if (!_regionEnd || _regionPosition < 0.0 ||
+            _regionPosition >= _regionEnd - _regionStart) return 0;
+        const double step = float(double(rate) * _file_sample_rate / AUDIO_SAMPLE_RATE_EXACT);
+        if (!step) return UINT32_MAX;
+        const double n = step < 0.0
+            ? floor(_regionPosition / -step) + 1.0
+            : ceil((_regionEnd - _regionStart - _regionPosition) / step);
+        return n >= UINT32_MAX ? UINT32_MAX : uint32_t(n);
+    }
+
+    uint32_t regionDurationFrames(float rate) const {
+        const double speed = fabs(float(double(rate) * _file_sample_rate / AUDIO_SAMPLE_RATE_EXACT));
+        if (!speed) return UINT32_MAX;
+        const double length = _regionEnd - _regionStart;
+        const double n = rate < 0.0 ? floor((length - 1.0) / speed) + 1.0
+                                    : ceil(length / speed);
+        return n >= UINT32_MAX ? UINT32_MAX : uint32_t(n);
+    }
+
     bool hasPlaybackRegion() const { return _regionEnd != 0; }
+    void setRegionFadeFrames(uint32_t frames) { _regionFadeFrames.store(frames); }
+    bool hasRegionFade() const { return _regionEnd && (_regionFadeFrames.load() || _regionFadeOut.load()); }
+    void fadeOutRegion(uint16_t frames) {
+        if (_regionEnd && frames)
+            _regionFadeOut.store((uint32_t(frames) << 16) | frames);
+    }
+    bool regionFadeOutComplete() const {
+        const uint32_t state = _regionFadeOut.load();
+        return state && !(state & 0xffffu);
+    }
     void pauseRegion() { _play_state = PAUSED; }
 
     void setBeatStart(uint16_t beatnum) {
@@ -1030,6 +1403,9 @@ protected:
     uint32_t _loop_finish = 0;
     uint32_t _file_samples = 0;
     uint32_t _regionStart = 0, _regionEnd = 0;
+    std::atomic<uint32_t> _regionFadeFrames{0};
+    // Upper half is total frames, lower half is remaining frames.
+    std::atomic<uint32_t> _regionFadeOut{0};
     int _file_sample_rate = AUDIO_SAMPLE_RATE_EXACT;
     int16_t _numChannels = -1;
     char *_filename = nullptr;
@@ -1037,7 +1413,22 @@ protected:
 	bool _bufferInPSRAM = false;
 
     ResampleInterpolationType _interpolationType = ResampleInterpolationType::resampleinterpolation_none;
-	static const size_t MAX_CHANNELS = 8;
+    static const size_t MAX_CHANNELS = 8;
+    int16_t* _regionCache = nullptr;
+    uint32_t _regionCacheStart = 0, _regionCacheFrames = 0;
+    std::atomic<bool> _regionRepeat{false};
+    bool _regionCacheReverse = false, _regionInSeam = false, _regionFirstPass = true;
+    bool _streamRegion = false;
+    double _regionPosition = 0.0, _regionOverlap = 0.0;
+    uint32_t _regionExit = 0, _regionExitTotal = 0;
+    uint32_t _regionSlew = 0, _regionSlewTotal = 0;
+    uint32_t _regionRetrigRemaining = 0, _regionRetrigTotal = 0;
+    double _regionRetrigPosition = 0.0, _regionRetrigRate = 1.0;
+    bool _regionRetrigHold = false;
+    uint32_t _regionRetrigCorrectionFrames = 1;
+    float _regionRetrigCorrection[MAX_CHANNELS] = {};
+    int16_t _regionLast[MAX_CHANNELS] = {}, _regionSlewFrom[MAX_CHANNELS] = {};
+    int16_t _regionRetrigFrom[MAX_CHANNELS] = {};
     unsigned int _numInterpolationPoints[MAX_CHANNELS] = {0};
     InterpolationData _interpolationPoints[MAX_CHANNELS][4] = {0};
     

@@ -3,11 +3,11 @@
  * Based on the OneShot and WavPlay applets and TeensyVariablePlayback.
  *
  * SD card: /Samples/00/ through /Samples/09/; arbitrary 16-bit WAV filenames.
- * Regions are relative to file length; no BPM metadata is required.
+ * Start is relative to file length; length is relative to the remaining frames.
  * Start/length CV is sampled on each trigger or loop cycle.
  */
 
-#include <TeensyVariablePlayback.h>
+#include "../Audio/AudioRegionPlayer_F32.h"
 #include <atomic>
 
 class WavScanApplet : public HemisphereAudioAppletF32 {
@@ -18,30 +18,26 @@ public:
     for (int ch = 0; ch < Channels(); ++ch) {
       PatchCableF32(InputF32(), ch, mixer[ch], 1);
       mixer[ch].gain(1, 1.0f);
-      mixer[ch].gain(0, 0.0f);
-      PatchCable(player, ch, converter, ch);
-      PatchCableF32(converter, ch, mixer[ch], 0);
+      mixer[ch].gain(0, 1.0f);
+      PatchCableF32(player, ch, mixer[ch], 0);
       PatchCableF32(mixer[ch], 0, OutputF32(), ch);
-    }
-    if (SDcard_Ready) {
-      player.enableInterpolation(true);
-      player.setBufferInPSRAM(false);
     }
     index_dirty = true;
   }
 
   void Unload() {
     request.store(REQ_NONE);
-    file_cv_lag = 0;
+    file_cv_pending.store(false);
+    file_sh_lag.store(0);
+    deferred_request = REQ_NONE;
     held_file_cv.store(0.0f);
     file_selection_dirty.store(true);
     armed = false;
     ready = false;
     player.close();
     loaded_sample = -1;
+    failed_sample = -1;
     index_dirty = true;
-    env_stage = ENV_IDLE;
-    env_level = 0.0f;
     starting = false;
     loaded_name[0] = '\0';
     scrolling = false;
@@ -53,7 +49,8 @@ public:
   void Reset() override {
     trigger_cv.Reset();
     reverse_cv.Reset();
-    file_cv_lag = 0;
+    file_cv_pending.store(false);
+    file_sh_lag.store(0);
     prev_gate = false;
   }
 
@@ -61,21 +58,25 @@ public:
     const bool gate = trigger_cv.Gate();
     const bool trig = trigger_cv.Clock();
     if (trig) {
-      if (transport == TOGGLE && TransportActive()) {
-        file_cv_lag = 0;
-        request.store(REQ_RELEASE);
-      } else if (file_sh && sample_cv.enabled()) {
-        // The digital edge can precede the settled ADC value. Use a
-        // per-instance countdown, as in the Karplus-Strong audio applet.
-        file_cv_lag = HEMISPHERE_ADC_LAG;
+      const Request next = transport == TOGGLE && TransportActive() ? REQ_RELEASE : REQ_PLAY;
+      if (file_sh && sample_cv.enabled()) {
+        // Give a clocked CV source the same settling time as other Phazerville S&H applets.
+        // Keep this countdown per audio applet, independent of the CV applet slots.
+        file_sh_request.store(next);
+        file_sh_lag.store(HEMISPHERE_ADC_LAG);
       } else {
-        Trigger();
+        file_sh_lag.store(0);
+        PublishTrigger(next);
       }
-    } else if (transport == GATE && prev_gate && !gate) {
-      file_cv_lag = 0;
-      request.store(REQ_RELEASE);
+    } else {
+      if (transport == GATE && prev_gate && !gate) {
+        // Still capture the clocked CV, but don't start after the gate has fallen.
+        file_sh_request.store(REQ_NONE);
+        request.store(REQ_RELEASE);
+      }
+      if (file_sh_lag.load() && --file_sh_lag == 0)
+        PublishTrigger(file_sh_request.load());
     }
-    if (file_cv_lag && --file_cv_lag == 0) Trigger();
     prev_gate = gate;
     if (reverse_cv.Clock()) reverse = !reverse;
 
@@ -85,10 +86,9 @@ public:
     rate_mod = constrain(rate, 0.0f, 4.0f);
     if (ready) player.setPlaybackRate(SignedRate());
 
-    UpdateEnvelope();
     float gain = dbToScalar(level) + level_cv.InF(0.0f);
     if (gain < 0.0f) gain = 0.0f;
-    for (int ch = 0; ch < Channels(); ++ch) mixer[ch].gain(0, gain * env_level);
+    player.setEnvelopeGain(gain);
   }
 
   void mainloop() override {
@@ -98,33 +98,72 @@ public:
       index_dirty = false;
       file_selection_dirty.store(true);
     }
-    const Request req = request.exchange(REQ_NONE);
-    const bool manual_selection = file_selection_dirty.exchange(false);
-    // Like WavPlay, hold the selected file, not a continuously applied CV offset.
-    if (!file_sh || req == REQ_PLAY) SelectSample();
-    else if (manual_selection) SelectSample(false);
-    if (req == REQ_STOP) StopPlayback();
-    if (req == REQ_RELEASE) BeginRelease();
-    if (request.load() == REQ_STOP && req != REQ_PLAY) return;
+    player.setLoopMode(loop_mode);
+    if (player.bufferUnderrun()) SetTimedLabel("SD Buf");
+    else if (player.updateLate()) SetTimedLabel("AUD Late");
+    else if (player.blockAllocationFailed()) SetTimedLabel("AUD Mem");
+    else if (player.loopMissed()) SetTimedLabel("XF Wait");
+    // Consume the clocked voltage and its transport request together. The
+    // control ISR must not publish a new trigger between these reads.
+    Request req;
+    bool captured = false;
+    float captured_cv = 0.0f;
+    if (file_sh) {
+      uint32_t primask;
+      __asm__ volatile("mrs %0, primask" : "=r" (primask) :: "memory");
+      __disable_irq();
+      req = request.exchange(REQ_NONE);
+      captured = file_cv_pending.exchange(false);
+      captured_cv = held_file_cv.load();
+      if (!primask) __enable_irq();
+    } else req = request.exchange(REQ_NONE);
 
-    // Do not change files underneath a release fade.
-    if (env_stage == ENV_RELEASE && req != REQ_PLAY) {
-      if (armed && !player.isPlaying()) {
-        if (loop_mode == ONCE) StopPlayback();
-        else if (request.load() == REQ_NONE) StartRegion(loop_mode == PINGPONG);
-      }
+    const bool manual_selection = file_selection_dirty.exchange(false);
+    if (!file_sh) SelectSample(sample_cv.InF());
+    else if (captured) SelectSample(captured_cv);
+    else if (manual_selection) SelectSample(0.0f, false);
+
+    if (req == REQ_STOP) {
+      StopPlayback();
+      return;
+    }
+    if (req == REQ_RELEASE) {
+      deferred_request = REQ_NONE;
+      if (armed && (release || fade_index)) {
+        const unsigned ms = release ? EnvelopeMillis(release) : FadeMillis();
+        player.releaseEnvelope(FadeFrames(ms));
+      } else StopPlayback();
+      return;
+    }
+
+    // Two readers can represent exactly two independent streams. While
+    // both are audible, keep the latest trigger instead of cutting a head.
+    if (player.transitioning()) {
+      if (req == REQ_PLAY) deferred_request = req;
+      return;
+    }
+    const Request deferred = deferred_request.exchange(REQ_NONE);
+    if (req == REQ_NONE) req = deferred;
+
+    if (player.isReleasing() && req != REQ_PLAY) {
+      if (player.releaseComplete() || (!player.isPlaying() && loop_mode == ONCE))
+        StopPlayback();
+      else if (!player.isPlaying()) StartRegion();
+      else player.service(StartPosition(), RegionLength());
       return;
     }
 
     const int selected = sample_mod;
     const uint8_t bank = folder_mod;
     const bool selection_changed = loaded_folder != bank || loaded_sample != selected;
-    const bool has_file = folder_files[bank] != 0;
-    if (!has_file) {
+    if (failed_folder != bank || failed_sample != selected || manual_selection || captured)
+      failed_sample = -1;
+
+    if (!folder_files[bank]) {
       if (loaded_sample >= 0) {
         StopPlayback();
-        ready = false;
         player.close();
+        ready = false;
         loaded_sample = -1;
         loaded_name[0] = '\0';
         scrolling = false;
@@ -134,29 +173,17 @@ public:
       return;
     }
 
-    if (req == REQ_PLAY) {
+    if (req == REQ_PLAY || (selection_changed && armed && failed_sample < 0)) {
       starting = true;
-      env_stage = ENV_IDLE;
-      env_level = 0.0f;
-      for (int ch = 0; ch < Channels(); ++ch) mixer[ch].gain(0, 0.0f);
-      if (selection_changed || !ready) LoadSample(bank, selected);
-      if (ready && request.load() != REQ_STOP) {
-        StartRegion(false);
-        if (armed) BeginAttack();
-      }
+      StartSelected(bank, selected);
       starting = false;
-    } else if (selection_changed) {
-      const bool was_playing = armed && (player.isPlaying() || loop_mode != ONCE);
+    } else if ((selection_changed || !ready) && !armed && failed_sample < 0) {
       LoadSample(bank, selected);
-      if (was_playing && ready && request.load() == REQ_NONE) StartRegion(false);
-      if (!armed) {
-        env_stage = ENV_IDLE;
-        env_level = 0.0f;
-      }
-    } else if (req != REQ_STOP && armed && !player.isPlaying()) {
+    } else if (armed && !player.isPlaying()) {
       if (loop_mode == ONCE) StopPlayback();
-      else if (request.load() == REQ_NONE) StartRegion(loop_mode == PINGPONG);
+      else StartRegion();
     }
+    player.service(StartPosition(), RegionLength());
   }
 
   void View() {
@@ -174,11 +201,11 @@ public:
     gfxEndCursor(cursor == FOLDER, "Folder");
     if (folder_present[shown_folder]) gfxPixel(18, 18);
 
-    gfxPrint(23, 13, "S");
-    gfxStartCursor(32, 13);
+    gfxPrint(22, 13, "S");
+    gfxStartCursor(31, 13);
     graphics.printf("%02u", shown_sample);
     gfxEndCursor(cursor == SAMPLE, SampleLabel());
-    if (ready && loaded_folder == shown_folder && loaded_sample == shown_sample) gfxPixel(44, 18);
+    if (ready && loaded_folder == shown_folder && loaded_sample == shown_sample) gfxPixel(43, 18);
     if (folder_only) gfxFrame(0, 12, 9, 10, true);
 
     if (file_sh) gfxIcon(46, 13, LINK_ICON);
@@ -205,6 +232,7 @@ public:
         gfxPos(21, 23);
       }
       PrintCompact(counter);
+      if (PlaybackReverse()) gfxInvert(18, 23, 28, 8);
     }
 
     gfxStartCursor(48, 23);
@@ -221,14 +249,14 @@ public:
     gfxEndCursor(cursor == TRIGGER_CV, false, trigger_cv.InputName(), "PlayTrig");
 
     const int start = StartPosition();
-    const int length = RegionLength(start);
+    const int length = RegionLength();
 
     gfxIcon(1, 33, START_ICON);
     gfxStartCursor(10, 33);
     PrintRegionValue(cursor == START_POS && EditMode() ? start_pos : start);
     gfxEndCursor(cursor == START_POS, "Start");
 
-    gfxIcon(33, 33, LENGTH_ICON);
+    gfxIcon(33, 33, END_ICON);
     gfxStartCursor(42, 33);
     PrintRegionValue(length);
     gfxEndCursor(cursor == LENGTH_POS, "Length");
@@ -253,13 +281,20 @@ public:
     switch (option_cursor) {
       case RATE:
       case RATE_CV:
-        gfxPrint(1, 53, pitch_cv ? "Pitch" : "Rate");
+        gfxPrint(1, 53, pitch_cv ? "V/Oct" : "Rate");
         gfxStartCursor(32, 53);
         graphics.printf("%3u%%", playrate);
         gfxEndCursor(cursor == RATE, true, nullptr, "PlayRate");
         gfxStartCursor(56, 53);
         gfxPrint(playrate_cv);
         gfxEndCursor(cursor == RATE_CV, false, playrate_cv.InputName(), "Rate CV");
+        break;
+      case FADE:
+        gfxPrint(1, 53, "XFade");
+        gfxStartCursor(34, 53);
+        if (fade_index) graphics.printf("%3u", FadeMillis());
+        else gfxPrint("Off");
+        gfxEndCursor(cursor == FADE, "XFade");
         break;
       case LEVEL:
       case LEVEL_CV:
@@ -297,11 +332,10 @@ public:
       SetTimedLabel(folder_only ? "ConFldr" : "ConNone");
     } else if (EditMode() && cursor == RATE) {
       pitch_cv = !pitch_cv;
-    } else if (TransportActive()) {
-      file_cv_lag = 0;
-      request.store(REQ_RELEASE);
     } else {
-      Trigger();
+      const Request next = TransportActive() ? REQ_RELEASE : REQ_PLAY;
+      file_sh_lag.store(0);
+      request.store(next);
     }
   }
 
@@ -317,6 +351,8 @@ public:
 
     if (cursor == FILE_SH) {
       file_sh = !file_sh;
+      file_cv_pending.store(false);
+      file_sh_lag.store(0);
       SetTimedLabel(file_sh ? "File S&H" : "File Live");
     } else if (cursor == REVERSE) {
       reverse = !reverse;
@@ -351,6 +387,10 @@ public:
       case RATE: playrate = constrain(int(playrate) + direction, 0, 400); break;
       case RATE_CV: playrate_cv.ChangeSource(direction); break;
       case LEVEL: level = constrain(level + direction, -90, 12); break;
+      case FADE:
+        fade_index = constrain(int(fade_index) + direction, 0, FADE_MAX_INDEX);
+        player.setRegionFadeFrames(FadeFrames(FadeMillis()));
+        break;
       case LEVEL_CV: level_cv.ChangeSource(direction); break;
       case TRIGGER_CV: trigger_cv.ChangeSource(direction); break;
       case TRIGGER_MODE: transport = constrain(transport + direction, 0, 2); break;
@@ -368,14 +408,15 @@ public:
 
   void OnDataRequest(std::array<uint64_t, CONFIG_SIZE>& data) override {
     request.store(REQ_NONE);
-    file_cv_lag = 0;
+    file_cv_pending.store(false);
+    file_sh_lag.store(0);
     StopPlayback();
     data[0] = PackPackables(folder, sample, sample_cv, playrate, level);
     data[1] = PackPackables(playrate_cv, level_cv, trigger_cv);
     data[2] = PackPackables(start_pos, length_pos, start_cv, length_cv);
     data[3] = PackPackables(reverse_cv, pack<2>(transport), pack<2>(loop_mode),
                             pack<1>(folder_only), pack<1>(pitch_cv),
-                            pack<1>(reverse), attack, release, pack<1>(file_sh));
+                            pack<1>(reverse), attack, release, pack<1>(file_sh), pack<4>(fade_index));
   }
 
   void OnDataReceive(const std::array<uint64_t, CONFIG_SIZE>& data) override {
@@ -384,12 +425,13 @@ public:
     UnpackPackables(data[2], start_pos, length_pos, start_cv, length_cv);
     UnpackPackables(data[3], reverse_cv, pack<2>(transport), pack<2>(loop_mode),
                             pack<1>(folder_only), pack<1>(pitch_cv),
-                            pack<1>(reverse), attack, release, pack<1>(file_sh));
+                            pack<1>(reverse), attack, release, pack<1>(file_sh), pack<4>(fade_index));
     folder = constrain(int(folder), 0, FOLDER_COUNT - 1);
     sample = min(sample, uint16_t(FILES_PER_FOLDER - 1));
     held_file_cv.store(0.0f);
     file_selection_dirty.store(true);
-    file_cv_lag = 0;
+    file_cv_pending.store(false);
+    file_sh_lag.store(0);
     transport = constrain(int(transport), 0, 2);
     loop_mode = constrain(int(loop_mode), 0, 2);
     playrate = min(playrate, uint16_t(400));
@@ -398,6 +440,8 @@ public:
     length_pos = constrain(int(length_pos), 1, 1000);
     attack = min(attack, uint8_t(ENV_MAX_INDEX));
     release = min(release, uint8_t(ENV_MAX_INDEX));
+    fade_index = min(fade_index, uint8_t(FADE_MAX_INDEX));
+    deferred_request = REQ_NONE;
     request.store(REQ_STOP);
   }
 
@@ -408,15 +452,16 @@ private:
   enum Cursor {
     FOLDER, SAMPLE, FILE_SH, SAMPLE_CV, TRIGGER_CV, REVERSE, REVERSE_CV,
     START_POS, START_CV, LENGTH_POS, LENGTH_CV, ATTACK, RELEASE,
-    RATE, RATE_CV, TRIGGER_MODE, LOOP_MODE, LEVEL, LEVEL_CV, NUM_PARAMS
+    RATE, RATE_CV, TRIGGER_MODE, LOOP_MODE, FADE, LEVEL, LEVEL_CV, NUM_PARAMS
   };
   enum { RETRIG, GATE, TOGGLE };
   enum { ONCE, REPEAT, PINGPONG };
   enum Request : uint8_t { REQ_NONE, REQ_PLAY, REQ_RELEASE, REQ_STOP };
-  enum EnvelopeStage : uint8_t { ENV_IDLE, ENV_ATTACK, ENV_SUSTAIN, ENV_RELEASE };
+
 
   static constexpr int FOLDER_COUNT = 10, FILES_PER_FOLDER = 100;
   static constexpr int ENV_MAX_INDEX = 189;
+  static constexpr int FADE_MAX_INDEX = 10;
 
   int cursor = 0;
   int option_cursor = RATE;
@@ -426,90 +471,69 @@ private:
   int8_t level = -3;
   uint8_t transport = RETRIG, loop_mode = ONCE;
   bool folder_only = false, file_sh = false, pitch_cv = false, reverse = false;
+  uint8_t fade_index = 0; // Off by default.
   uint8_t attack = 0, release = 5; // Indices into EnvelopeMillis().
   CVInputMap sample_cv, playrate_cv, level_cv, start_cv, length_cv;
   DigitalInputMap trigger_cv, reverse_cv;
 
-  AudioPlaySdResmp player;
-  AudioConvertI16toF32Multi<STEREO> converter;
+  AudioRegionPlayer_F32 player;
   AudioMixer4_F32 mixer[2];
 
   std::atomic<Request> request{REQ_NONE};
   std::atomic<float> held_file_cv{0.0f};
   std::atomic<bool> file_selection_dirty{true};
-  volatile uint8_t file_cv_lag = 0;
+  std::atomic<bool> file_cv_pending{false};
+  std::atomic<uint8_t> file_sh_lag{0};
+  std::atomic<Request> file_sh_request{REQ_NONE};
+  std::atomic<Request> deferred_request{REQ_NONE};
   volatile float rate_mod = 1.0f;
-  bool prev_gate = false, pingpong_reverse = false;
+  bool prev_gate = false;
   volatile bool armed = false, starting = false;
   bool ready = false, index_dirty = true;
   uint16_t folder_files[FOLDER_COUNT] = {};
   bool folder_present[FOLDER_COUNT] = {};
   int total_files = 0;
-  volatile EnvelopeStage env_stage = ENV_IDLE;
-  volatile float env_level = 0.0f;
   int loaded_sample = -1;
   uint8_t loaded_folder = 0;
+  int failed_sample = -1;
+  uint8_t failed_folder = 0;
+  char loaded_path[280] = {};
   const char* error_label = nullptr;
   char loaded_name[256] = {}, name_label[9] = {};
   bool scrolling = false;
   uint32_t scroll_start = 0;
 
+  void PublishTrigger(Request next) {
+    // File S&H clocks independently of transport, including a toggle to stop.
+    if (file_sh) {
+      held_file_cv.store(sample_cv.InF());
+      file_cv_pending.store(true);
+    }
+    if (next != REQ_NONE) request.store(next);
+  }
+
   bool TransportActive() {
+    if (file_sh_lag.load()) {
+      const Request delayed = file_sh_request.load();
+      if (delayed != REQ_NONE) return delayed == REQ_PLAY;
+    }
     const Request pending = request.load();
-    return file_cv_lag || pending == REQ_PLAY ||
-           (pending == REQ_NONE && (armed || starting) && env_stage != ENV_RELEASE);
-  }
-
-  void Trigger() {
-    file_cv_lag = 0;
-    if (file_sh) held_file_cv.store(sample_cv.InF());
-    request.store(REQ_PLAY);
-  }
-
-  void BeginAttack() {
-    env_level = attack ? 0.0f : 1.0f;
-    env_stage = attack ? ENV_ATTACK : ENV_SUSTAIN;
-  }
-
-  void BeginRelease() {
-    if (!armed || !release || env_level <= 0.0f) StopPlayback();
-    else env_stage = ENV_RELEASE;
+    return deferred_request.load() == REQ_PLAY || pending == REQ_PLAY ||
+           (pending == REQ_NONE && (armed || starting) && !player.isReleasing());
   }
 
   void StopPlayback() {
-    env_stage = ENV_IDLE;
-    env_level = 0.0f;
+    deferred_request = REQ_NONE;
     armed = false;
-    if (ready) player.stop();
+    player.stop();
   }
 
-  void UpdateEnvelope() {
-    switch (env_stage) {
-      case ENV_ATTACK:
-        env_level = attack ? min(1.0f, env_level + 1.0f / (HEMISPHERE_CLOCK_TICKS * EnvelopeMillis(attack))) : 1.0f;
-        if (env_level >= 1.0f) env_stage = ENV_SUSTAIN;
-        break;
-      case ENV_RELEASE:
-        env_level = release ? max(0.0f, env_level - 1.0f / (HEMISPHERE_CLOCK_TICKS * EnvelopeMillis(release))) : 0.0f;
-        if (env_level <= 0.0f) {
-          env_stage = ENV_IDLE;
-          // Never replace a newer transport event with an envelope stop.
-          Request pending = REQ_NONE;
-          request.compare_exchange_strong(pending, REQ_STOP);
-        }
-        break;
-      case ENV_IDLE:
-      case ENV_SUSTAIN: break;
-    }
-  }
-
-  void SelectSample(bool apply_cv = true) {
+  void SelectSample(float cv, bool apply_cv = true) {
     const int count = folder_files[folder];
     sample = constrain(int(sample), 0, max(0, count - 1));
     folder_mod = folder;
     sample_mod = sample;
     if (!apply_cv || !sample_cv.enabled()) return;
-    const float cv = file_sh ? held_file_cv.load() : sample_cv.InF();
     if (folder_only) {
       sample_mod = constrain(int(sample) + int(cv * count), 0, max(0, count - 1));
     } else if (total_files) {
@@ -529,19 +553,19 @@ private:
   }
 
   bool PlaybackReverse() {
-    return reverse ^ (player.isPlaying() && pingpong_reverse);
+    return player.isPlaying() ? player.playbackReverse() : reverse;
   }
 
   float SignedRate() {
-    return (reverse ^ pingpong_reverse) ? -rate_mod : rate_mod;
+    return reverse ? -rate_mod : rate_mod;
   }
 
   int StartPosition() {
     return constrain(int(start_pos) + start_cv.InRescaled(1000), 0, 999);
   }
 
-  int RegionLength(int start) {
-    return constrain(int(length_pos) + length_cv.InRescaled(1000), 1, 1000 - start);
+  int RegionLength() {
+    return constrain(int(length_pos) + length_cv.InRescaled(1000), 1, 1000);
   }
 
   static unsigned EnvelopeMillis(uint8_t index) {
@@ -580,26 +604,24 @@ private:
     PrintCompact(buf);
   }
 
-  void StartRegion(bool bounce) {
+  unsigned FadeMillis() const {
+    static constexpr uint8_t times[] = {0, 1, 2, 5, 10, 20, 50, 100, 150, 200, 250};
+    return times[fade_index];
+  }
+
+  static uint32_t FadeFrames(unsigned ms) {
+    return uint32_t(ms * AUDIO_SAMPLE_RATE_EXACT / 1000.0f + 0.5f);
+  }
+
+  void StartRegion() {
     if (!ready) return;
-    pingpong_reverse = bounce ? !pingpong_reverse : false;
-    const int start = StartPosition();
-    const int end = start + RegionLength(start);
-    const uint32_t frames = player.getFileFrames();
-    if (!frames) {
-      armed = false;
-      env_stage = ENV_IDLE;
-      env_level = 0.0f;
-      return;
-    }
-    const uint32_t first = uint64_t(frames) * start / 1000;
-    uint32_t last = uint64_t(frames) * end / 1000;
-    if (last <= first) last = first + 1;
-    armed = player.playRegion(first, last, SignedRate());
-    if (!armed) {
-      env_stage = ENV_IDLE;
-      env_level = 0.0f;
-      SetTimedLabel("SD Err");
+    const int start = StartPosition(), length = RegionLength();
+    if (player.startRegion(loaded_path, start, length, SignedRate(),
+                           FadeFrames(FadeMillis()), loop_mode, 0, false)) {
+      armed = true;
+    } else {
+      ReportError(player.getLoadError());
+      StopPlayback();
     }
   }
 
@@ -634,19 +656,16 @@ private:
     }
   }
 
-  void LoadSample(uint8_t bank, int index) {
-    ready = false;
-    armed = false;
-    player.close();
-    loaded_name[0] = '\0';
-    scrolling = false;
-    loaded_folder = bank;
-    loaded_sample = index;
-    error_label = nullptr;
-    char path[24], filename[280];
-    snprintf(path, sizeof(path), "/Samples/%02u/", loaded_folder);
+  bool FindSample(uint8_t bank, int index, char* filename, size_t size) {
+    char path[24];
+    snprintf(path, sizeof(path), "/Samples/%02u/", bank);
+    newdigate::AudioEventResponder::disableResponse();
+    player.refillActive();
     File dir = SD.open(path);
-    if (!dir) { ReportError(newdigate::PlaybackLoadError::NoFile); return; }
+    if (!dir) {
+      newdigate::AudioEventResponder::enableResponse();
+      return false;
+    }
     bool found = false;
     int i = 0;
     while (true) {
@@ -654,21 +673,74 @@ private:
       if (!entry) break;
       const char* name = entry.name();
       if (!entry.isDirectory() && IsWav(name) && i++ == index) {
-        const int result = snprintf(filename, sizeof(filename), "%s%s", path, name);
-        found = result >= 0 && size_t(result) < sizeof(filename);
+        const int result = snprintf(filename, size, "%s%s", path, name);
+        found = result >= 0 && size_t(result) < size;
         entry.close();
         break;
       }
       entry.close();
+      player.refillActive();
     }
     dir.close();
-    if (!found) { ReportError(newdigate::PlaybackLoadError::NoFile); return; }
-    ready = player.playWav(filename);
-    ReportError(player.getLoadError());
-    if (ready) {
-      const char* name = strrchr(filename, '/') + 1;
-      snprintf(loaded_name, sizeof(loaded_name), "%.*s", int(strlen(name) - 4), name);
+    player.refillActive();
+    newdigate::AudioEventResponder::enableResponse();
+    return found;
+  }
+
+  void SetLoaded(uint8_t bank, int index, const char* filename) {
+    loaded_folder = bank;
+    loaded_sample = index;
+    snprintf(loaded_path, sizeof(loaded_path), "%s", filename);
+    const char* name = strrchr(filename, '/') + 1;
+    snprintf(loaded_name, sizeof(loaded_name), "%.*s", int(strlen(name) - 4), name);
+    scrolling = false;
+    ready = true;
+    failed_sample = -1;
+    error_label = nullptr;
+  }
+
+  void LoadFailed(uint8_t bank, int index, newdigate::PlaybackLoadError err) {
+    failed_folder = bank;
+    failed_sample = index;
+    ReportError(err);
+  }
+
+  void LoadSample(uint8_t bank, int index) {
+    char filename[280];
+    if (!FindSample(bank, index, filename, sizeof(filename))) {
+      LoadFailed(bank, index, newdigate::PlaybackLoadError::NoFile);
+      return;
     }
+    if (!player.load(filename)) {
+      ready = false;
+      LoadFailed(bank, index, player.getLoadError());
+      return;
+    }
+    SetLoaded(bank, index, filename);
+  }
+
+  void StartSelected(uint8_t bank, int index) {
+    char filename[280];
+    if (ready && loaded_folder == bank && loaded_sample == index)
+      snprintf(filename, sizeof(filename), "%s", loaded_path);
+    else if (!FindSample(bank, index, filename, sizeof(filename))) {
+      LoadFailed(bank, index, newdigate::PlaybackLoadError::NoFile);
+      return;
+    }
+    const int start = StartPosition(), length = RegionLength();
+    const float rate = reverse ? -rate_mod : rate_mod;
+    if (!player.startRegion(filename, start, length, rate,
+                            FadeFrames(FadeMillis()), loop_mode,
+                            FadeFrames(EnvelopeMillis(attack)), true)) {
+      // A natural seam may have started since the mainloop checked.
+      if (player.getLoadError() == newdigate::PlaybackLoadError::None)
+        deferred_request = REQ_PLAY;
+      else
+        LoadFailed(bank, index, player.getLoadError());
+      return;
+    }
+    SetLoaded(bank, index, filename);
+    armed = true;
   }
 
   const char* SampleLabel() {

@@ -2,6 +2,7 @@
 #define TEENSY_RESAMPLING_SDREADER_PLAYRESMP_H
 
 #include "Arduino.h"
+#include <atomic>
 #include "Audio.h"
 #include "loop_type.h"
 #include "PlaybackLoadError.h"
@@ -189,6 +190,7 @@ class AudioPlayResmp : public AudioStream, public newdigate::AudioEventResponder
 			disableResponse();
 			clearEvent();
             reader->stop();
+            reader->releaseRegionCrossfade();
             reader->reset();
 			enableResponse();
         }
@@ -219,19 +221,47 @@ class AudioPlayResmp : public AudioStream, public newdigate::AudioEventResponder
         }
 
         uint32_t getFileFrames() const { return reader->getFileFrames(); }
+        void setRegionFadeFrames(uint32_t frames) { reader->setRegionFadeFrames(frames); }
+        void fadeOutRegion(uint16_t frames) { reader->fadeOutRegion(frames); }
+        bool regionFadeOutComplete() const { return reader->regionFadeOutComplete(); }
 
-        bool playRegion(uint32_t start, uint32_t end, float rate) {
+        void setRegionRepeatEnabled(bool enabled) { reader->setRegionRepeatEnabled(enabled); }
+        bool hasRegionCrossfade() const { return reader->hasRegionCrossfade(); }
+
+        bool crossfadeRegionRetrigger(float rate, uint32_t frames) {
+            const bool intEnabled = NVIC_IS_ENABLED(IRQ_SOFTWARE) != 0;
+            AudioNoInterrupts();
+            const bool started = reader->crossfadeRegionRetrigger(rate, frames);
+            if (intEnabled) AudioInterrupts();
+            return started;
+        }
+
+        bool playRegion(uint32_t start, uint32_t end, float rate,
+                        bool crossfade = false, bool repeat = true) {
             disableResponse();
             reader->stop();
             clearEvent();
             const bool valid = reader->setPlaybackRegion(start, end);
             if (valid) {
                 reader->setPlaybackRate(rate);
+                reader->prepareRegionCrossfade(crossfade, repeat);
                 reader->retrigger();
-            }
+            } else reader->releaseRegionCrossfade();
             enableResponse();
             return valid && reader->isPlaying();
         }
+
+        enum EnvelopeStage : uint8_t { ENV_IDLE, ENV_ATTACK, ENV_SUSTAIN, ENV_RELEASE, ENV_RECOVER };
+        void enableEnvelope(bool enabled) { envelopeEnabled = enabled; }
+        void setEnvelopeGain(float gain) { gainTarget.store(gain); }
+        EnvelopeStage envelopeStage() const { return envelopeState.load(); }
+        void startEnvelope(uint32_t frames) { changeEnvelope(ENV_ATTACK, frames, true); }
+        void releaseEnvelope(uint32_t frames) { changeEnvelope(ENV_RELEASE, frames, false); }
+        void resumeEnvelope(uint32_t frames) {
+            if (envelopeStage() == ENV_RELEASE || envelopeStage() == ENV_IDLE)
+                changeEnvelope(ENV_RECOVER, frames, false);
+        }
+        void resetEnvelope() { changeEnvelope(ENV_IDLE, 0, true); }
 
         void update()
         {
@@ -260,12 +290,15 @@ class AudioPlayResmp : public AudioStream, public newdigate::AudioEventResponder
                 if (reader->available()) {
                     // we can read more data from the file...
                     n = reader->read((void**)data, AUDIO_BLOCK_SAMPLES);
+                    const bool regionFaded = reader->hasRegionFade();
+                    if (envelopeEnabled) applyEnvelope(data, _numChannels, n);
                     for (int channel = 0; channel < _numChannels; channel++) {
                       if (n < AUDIO_BLOCK_SAMPLES) {
                         // end of file, fade out last block
                         size_t si; // sample index
                         for (si = 0; si < n; ++si) {
-                          data[channel][si] = data[channel][si] * (n - si) / n;
+                          if (!regionFaded)
+                              data[channel][si] = data[channel][si] * (n - si) / n;
                         }
                         // set remaining bytes of block to zero
                         while (si < AUDIO_BLOCK_SAMPLES) data[channel][si++] = 0;
@@ -330,6 +363,50 @@ class AudioPlayResmp : public AudioStream, public newdigate::AudioEventResponder
 
         int32_t getLoopFinish() {
             return reader->getLoopFinish();
+        }
+
+    private:
+        bool envelopeEnabled = false;
+        std::atomic<EnvelopeStage> envelopeState{ENV_IDLE};
+        std::atomic<float> gainTarget{1.0f};
+        float envelopeGain = 0.0f, envelopeStep = 0.0f, currentGain = 1.0f;
+
+        void changeEnvelope(EnvelopeStage stage, uint32_t frames, bool reset) {
+            const bool intEnabled = NVIC_IS_ENABLED(IRQ_SOFTWARE) != 0;
+            AudioNoInterrupts();
+            if (reset) envelopeGain = 0.0f;
+            if (stage == ENV_ATTACK && reset) currentGain = gainTarget.load();
+            envelopeStep = frames ? 1.0f / frames : 1.0f;
+            if (!frames) {
+                envelopeGain = (stage == ENV_ATTACK || stage == ENV_RECOVER) ? 1.0f : 0.0f;
+                stage = envelopeGain > 0.0f ? ENV_SUSTAIN : ENV_IDLE;
+            }
+            envelopeState.store(stage);
+            if (intEnabled) AudioInterrupts();
+        }
+
+        void applyEnvelope(int16_t **data, int channels, unsigned int n) {
+            const float target = gainTarget.load();
+            const float gainStep = (target - currentGain) / AUDIO_BLOCK_SAMPLES;
+            for (unsigned int i = 0; i < n; ++i) {
+                const float gain = envelopeGain * currentGain;
+                for (int ch = 0; ch < channels; ++ch) {
+                    const float sample = data[ch][i] * gain;
+                    data[ch][i] = int16_t(fmaxf(-32768.0f, fminf(32767.0f, sample)));
+                }
+                currentGain += gainStep;
+                switch (envelopeState.load()) {
+                    case ENV_ATTACK: case ENV_RECOVER:
+                        envelopeGain = fminf(1.0f, envelopeGain + envelopeStep);
+                        if (envelopeGain >= 1.0f) envelopeState.store(ENV_SUSTAIN);
+                        break;
+                    case ENV_RELEASE:
+                        envelopeGain = fmaxf(0.0f, envelopeGain - envelopeStep);
+                        if (envelopeGain <= 0.0f) envelopeState.store(ENV_IDLE);
+                        break;
+                    default: break;
+                }
+            }
         }
 
     protected:
