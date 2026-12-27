@@ -2,7 +2,7 @@
  * WavScan - CV-controlled sample regions
  * Based on the OneShot and WavPlay applets and TeensyVariablePlayback.
  *
- * SD card: /Samples/00/ through /Samples/09/; arbitrary 16-bit WAV filenames.
+ * SD card: /Samples/00/ through /Samples/99/; arbitrary 16-bit WAV filenames.
  * Start is relative to file length; length is relative to the remaining frames.
  * Start/length CV is sampled on each trigger or loop cycle.
  */
@@ -191,15 +191,18 @@ public:
     const bool editing_file = EditMode() && (cursor == FOLDER || cursor == SAMPLE);
     const uint8_t shown_folder = editing_file ? folder : folder_mod;
     const uint16_t shown_sample = editing_file ? sample : sample_mod;
+    char number[6];
     gfxPrint(2, 13, "F");
     gfxStartCursor(11, 13);
-    graphics.printf("%u", shown_folder);
+    snprintf(number, sizeof(number), "%02u", unsigned(shown_folder));
+    PrintCompact(number);
     gfxEndCursor(cursor == FOLDER, "Folder");
-    if (folder_present[shown_folder]) gfxPixel(18, 18);
+    if (folder_present[shown_folder]) gfxPixel(20, 18);
 
-    gfxPrint(22, 13, "S");
-    gfxStartCursor(31, 13);
-    graphics.printf("%02u", shown_sample);
+    gfxPrint(23, 13, "S");
+    gfxStartCursor(32, 13);
+    snprintf(number, sizeof(number), "%02u", unsigned(shown_sample));
+    PrintCompact(number);
     gfxEndCursor(cursor == SAMPLE, SampleLabel());
     if (ready && loaded_folder == shown_folder && loaded_sample == shown_sample) gfxPixel(43, 18);
     if (folder_only) gfxFrame(0, 12, 9, 10, true);
@@ -253,7 +256,7 @@ public:
     gfxEndCursor(cursor == START_POS, "Start");
 
     gfxIcon(33, 33, END_ICON);
-    gfxStartCursor(42, 33);
+    gfxStartCursor(44, 33);
     PrintRegionValue(length);
     gfxEndCursor(cursor == LENGTH_POS, "Length");
     gfxStartCursor(56, 33);
@@ -277,26 +280,31 @@ public:
     switch (option_cursor) {
       case RATE:
       case RATE_CV:
-        gfxPrint(1, 53, pitch_cv ? "V/Oct" : "Rate");
-        gfxStartCursor(32, 53);
-        graphics.printf("%3u%%", playrate);
-        gfxEndCursor(cursor == RATE, true, nullptr, "PlayRate");
-        gfxStartCursor(56, 53);
+      case FADE: {
+        char value[6];
+        gfxIcon(1, 53, pitch_cv ? VOCT_ICON : GAUGE_ICON);
+        gfxStartCursor(12, 53);
+        snprintf(value, sizeof(value), "%3u", unsigned(playrate));
+        PrintCompact(value);
+        gfxEndCursor(cursor == RATE, true, nullptr, pitch_cv ? "V/Oct" : "Rate");
+        gfxStartCursor(23, 53);
         gfxPrint(playrate_cv);
-        gfxEndCursor(cursor == RATE_CV, false, playrate_cv.InputName(), "Rate CV");
-        break;
-      case FADE:
-        gfxPrint(1, 53, "XFade");
-        gfxStartCursor(34, 53);
-        if (fade_index) graphics.printf("%3u", FadeMillis());
-        else gfxPrint("Off");
+        gfxEndCursor(cursor == RATE_CV, false, playrate_cv.InputName(), "RateCV");
+
+        gfxIcon(33, 53, XFADE_ICON);
+        gfxStartCursor(44, 53);
+        if (fade_index) {
+          snprintf(value, sizeof(value), "%3u", FadeMillis());
+          PrintCompact(value);
+        } else gfxPrint("Off");
         gfxEndCursor(cursor == FADE, "XFade");
         break;
+      }
       case LEVEL:
       case LEVEL_CV:
         gfxPrint(1, 53, "Lvl");
-        gfxStartCursor(28, 53);
-        graphics.printf("%3d", level);
+        gfxStartCursor(23, 53);
+        graphics.printf("%3ddB", int(level));
         gfxEndCursor(cursor == LEVEL, "Level dB");
         gfxStartCursor(56, 53);
         gfxPrint(level_cv);
@@ -448,14 +456,14 @@ private:
   enum Cursor {
     FOLDER, SAMPLE, FILE_SH, SAMPLE_CV, TRIGGER_CV, REVERSE, REVERSE_CV,
     START_POS, START_CV, LENGTH_POS, LENGTH_CV, ATTACK, RELEASE,
-    RATE, RATE_CV, TRIGGER_MODE, LOOP_MODE, FADE, LEVEL, LEVEL_CV, NUM_PARAMS
+    RATE, RATE_CV, FADE, TRIGGER_MODE, LOOP_MODE, LEVEL, LEVEL_CV, NUM_PARAMS
   };
   enum { RETRIG, GATE, TOGGLE };
   enum { ONCE, REPEAT, PINGPONG };
   enum Request : uint8_t { REQ_NONE, REQ_PLAY, REQ_RELEASE, REQ_STOP };
 
 
-  static constexpr int FOLDER_COUNT = 10, FILES_PER_FOLDER = 100;
+  static constexpr int FOLDER_COUNT = 100, FILES_PER_FOLDER = 100;
   static constexpr int ENV_MAX_INDEX = 189;
   static constexpr int FADE_MAX_INDEX = 10;
 
@@ -580,8 +588,6 @@ private:
       } else {
         if (*text >= '0' && *text <= '9')
           gfxBitmap(x, y, 3, COMPACT_DIGITS[*text - '0']);
-        else if (*text == '%')
-          gfxBitmap(x, y, 3, COMPACT_PERCENT);
         x += 4;
       }
     }
@@ -636,20 +642,27 @@ private:
     total_files = 0;
     for (int bank = 0; bank < FOLDER_COUNT; ++bank) {
       folder_files[bank] = 0;
-      char path[24];
-      snprintf(path, sizeof(path), "/Samples/%02u/", unsigned(bank));
-      File dir = SD.open(path);
-      folder_present[bank] = bool(dir);
-      if (!dir) continue;
-      while (folder_files[bank] < FILES_PER_FOLDER) {
-        File entry = dir.openNextFile();
-        if (!entry) break;
-        if (!entry.isDirectory() && IsWav(entry.name())) ++folder_files[bank];
-        entry.close();
+      folder_present[bank] = false;
+    }
+    File root = SD.open("/Samples/");
+    if (!root) return;
+    while (File dir = root.openNextFile()) {
+      const char* name = dir.name();
+      if (dir.isDirectory() && name && strlen(name) == 2 &&
+          name[0] >= '0' && name[0] <= '9' && name[1] >= '0' && name[1] <= '9') {
+        const int bank = (name[0] - '0') * 10 + name[1] - '0';
+        folder_present[bank] = true;
+        while (folder_files[bank] < FILES_PER_FOLDER) {
+          File entry = dir.openNextFile();
+          if (!entry) break;
+          if (!entry.isDirectory() && IsWav(entry.name())) ++folder_files[bank];
+          entry.close();
+        }
+        total_files += folder_files[bank];
       }
       dir.close();
-      total_files += folder_files[bank];
     }
+    root.close();
   }
 
   bool FindSample(uint8_t bank, int index, char* filename, size_t size) {
