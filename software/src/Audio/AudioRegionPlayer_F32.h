@@ -1,5 +1,10 @@
 #pragma once
 
+// Dual-head region playback developed for Phazerville's WavScan applet.
+// Uses Teensy Variable Playback by Nic Newdigate (MIT license).
+// https://github.com/newdigate/teensy-variable-playback
+// See extern/teensy-variable-playback/LICENSE for the original license.
+
 #include <Audio.h>
 #include <atomic>
 #include <cstring>
