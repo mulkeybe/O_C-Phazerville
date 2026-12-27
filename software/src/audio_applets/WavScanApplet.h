@@ -9,6 +9,7 @@
 
 #include "../Audio/AudioRegionPlayer_F32.h"
 #include <atomic>
+#include <PlaybackCriticalSection.h>
 
 class WavScanApplet : public HemisphereAudioAppletF32 {
 public:
@@ -39,7 +40,7 @@ public:
     failed_sample = -1;
     index_dirty = true;
     starting = false;
-    loaded_name[0] = '\0';
+    loaded_path[0] = '\0';
     scrolling = false;
     error_label = nullptr;
     ClearTimedLabel();
@@ -104,15 +105,20 @@ public:
     Request req;
     bool captured = false;
     float captured_cv = 0.0f;
-    if (file_sh) {
-      uint32_t primask;
-      __asm__ volatile("mrs %0, primask" : "=r" (primask) :: "memory");
-      __disable_irq();
+    // Keep the consumed request visible to the control ISR until handled.
+    struct RequestScope {
+      std::atomic<Request>& active;
+      ~RequestScope() { active.store(REQ_NONE); }
+    } scope{active_request};
+    {
+      newdigate::PlaybackCriticalSection lock;
       req = request.exchange(REQ_NONE);
-      captured = file_cv_pending.exchange(false);
-      captured_cv = held_file_cv.load();
-      if (!primask) __enable_irq();
-    } else req = request.exchange(REQ_NONE);
+      active_request.store(req);
+      if (file_sh) {
+        captured = file_cv_pending.exchange(false);
+        captured_cv = held_file_cv.load();
+      }
+    }
 
     const bool manual_selection = file_selection_dirty.exchange(false);
     if (!file_sh) SelectSample(sample_cv.InF());
@@ -138,11 +144,15 @@ public:
       if (req == REQ_PLAY) deferred_request = req;
       return;
     }
-    const Request deferred = deferred_request.exchange(REQ_NONE);
-    if (req == REQ_NONE) req = deferred;
+    {
+      newdigate::PlaybackCriticalSection lock;
+      const Request deferred = deferred_request.exchange(REQ_NONE);
+      if (req == REQ_NONE) req = deferred;
+      active_request.store(req);
+    }
 
     if (player.isReleasing() && req != REQ_PLAY) {
-      if (player.releaseComplete() || (!player.isPlaying() && loop_mode == ONCE))
+      if (player.releaseComplete() || (!player.isPlaying() && loop_mode == LoopMode::ONCE))
         StopPlayback();
       else if (!player.isPlaying()) StartRegion();
       else player.service(StartPosition(), RegionLength());
@@ -157,11 +167,10 @@ public:
 
     if (!folder_files[bank]) {
       if (loaded_sample >= 0) {
-        StopPlayback();
-        player.close();
+        StopPlayback(true);
         ready = false;
         loaded_sample = -1;
-        loaded_name[0] = '\0';
+        loaded_path[0] = '\0';
         scrolling = false;
       }
       error_label = "No File";
@@ -176,7 +185,7 @@ public:
     } else if ((selection_changed || !ready) && !armed && failed_sample < 0) {
       LoadSample(bank, selected);
     } else if (armed && !player.isPlaying()) {
-      if (loop_mode == ONCE) StopPlayback();
+      if (loop_mode == LoopMode::ONCE) StopPlayback();
       else StartRegion();
     }
     player.service(StartPosition(), RegionLength());
@@ -191,24 +200,21 @@ public:
     const bool editing_file = EditMode() && (cursor == FOLDER || cursor == SAMPLE);
     const uint8_t shown_folder = editing_file ? folder : folder_mod;
     const uint16_t shown_sample = editing_file ? sample : sample_mod;
-    char number[6];
     gfxPrint(2, 13, "F");
     gfxStartCursor(11, 13);
-    snprintf(number, sizeof(number), "%02u", unsigned(shown_folder));
-    PrintCompact(number);
+    gfxPrintCompact(shown_folder, 2, true);
     gfxEndCursor(cursor == FOLDER, "Folder");
     if (folder_present[shown_folder]) gfxPixel(20, 18);
 
     gfxPrint(23, 13, "S");
     gfxStartCursor(32, 13);
-    snprintf(number, sizeof(number), "%02u", unsigned(shown_sample));
-    PrintCompact(number);
+    gfxPrintCompact(shown_sample, 2, true);
     gfxEndCursor(cursor == SAMPLE, SampleLabel());
     if (ready && loaded_folder == shown_folder && loaded_sample == shown_sample) gfxPixel(43, 18);
     if (folder_only) gfxFrame(0, 12, 9, 10, true);
 
     if (file_sh) gfxIcon(46, 13, LINK_ICON);
-    if (cursor == FILE_SH) gfxFrame(45, 12, 10, 10, true);
+    if (cursor == FILE_SH) gfxCursor(46, 21, 8, "File S&H");
     gfxStartCursor(56, 13);
     gfxPrint(sample_cv);
     gfxEndCursor(cursor == SAMPLE_CV, true, sample_cv.InputName(), "FileCV");
@@ -218,7 +224,7 @@ public:
 
     if (playing) {
       const uint32_t ms = player.positionMillis();
-      char counter[16];
+      char counter[8];
       if (ms < 1000000) {
         snprintf(counter, sizeof(counter), "%03lu.%03lu",
                  (unsigned long)(ms / 1000), (unsigned long)(ms % 1000));
@@ -230,7 +236,7 @@ public:
                  (unsigned long)(ms / 1000 % 60));
         gfxPos(21, 23);
       }
-      PrintCompact(counter);
+      gfxPrintCompact(counter);
       if (PlaybackReverse()) gfxInvert(18, 23, 28, 8);
     }
 
@@ -252,40 +258,38 @@ public:
 
     gfxIcon(1, 33, START_ICON);
     gfxStartCursor(10, 33);
-    PrintRegionValue(cursor == START_POS && EditMode() ? start_pos : start);
+    gfxPrintRegionValue(cursor == START_POS && EditMode() ? start_pos : start);
     gfxEndCursor(cursor == START_POS, "Start");
 
     gfxIcon(33, 33, END_ICON);
     gfxStartCursor(44, 33);
-    PrintRegionValue(length);
+    gfxPrintRegionValue(length);
     gfxEndCursor(cursor == LENGTH_POS, "Length");
     gfxStartCursor(56, 33);
     gfxPrint(length_cv);
     gfxEndCursor(cursor == LENGTH_CV, false, length_cv.InputName(), "Length CV");
 
-    gfxStartCursor(23, 33);
+    gfxStartCursor(22, 33);
     gfxPrint(start_cv);
     gfxEndCursor(cursor == START_CV, false, start_cv.InputName(), "Start CV");
 
     gfxIcon(1, 43, ATTACK_ICON);
     gfxStartCursor(12, 43);
-    PrintEnvelopeValue(attack);
+    gfxPrintCompact(EnvelopeMillis(attack), 4);
     gfxEndCursor(cursor == ATTACK, "Attack ms");
     gfxIcon(33, 43, RELEASE_ICON);
     gfxStartCursor(44, 43);
-    PrintEnvelopeValue(release);
+    gfxPrintCompact(EnvelopeMillis(release), 4);
     gfxEndCursor(cursor == RELEASE, "Rel ms");
 
     // Keep the last secondary parameter visible while editing the main rows.
     switch (option_cursor) {
       case RATE:
       case RATE_CV:
-      case FADE: {
-        char value[6];
+      case FADE:
         gfxIcon(1, 53, pitch_cv ? VOCT_ICON : GAUGE_ICON);
         gfxStartCursor(12, 53);
-        snprintf(value, sizeof(value), "%3u", unsigned(playrate));
-        PrintCompact(value);
+        gfxPrintCompact(playrate, 3);
         gfxEndCursor(cursor == RATE, true, nullptr, pitch_cv ? "V/Oct" : "Rate");
         gfxStartCursor(23, 53);
         gfxPrint(playrate_cv);
@@ -293,19 +297,16 @@ public:
 
         gfxIcon(33, 53, XFADE_ICON);
         gfxStartCursor(44, 53);
-        if (fade_index) {
-          snprintf(value, sizeof(value), "%3u", FadeMillis());
-          PrintCompact(value);
-        } else gfxPrint("Off");
+        if (fade_index) gfxPrintCompact(FadeMillis(), 3);
+        else gfxPrint("Off");
         gfxEndCursor(cursor == FADE, "XFade");
         break;
-      }
       case LEVEL:
       case LEVEL_CV:
         gfxPrint(1, 53, "Lvl");
         gfxStartCursor(23, 53);
-        graphics.printf("%3ddB", int(level));
-        gfxEndCursor(cursor == LEVEL, "Level dB");
+        gfxPrintDb(level);
+        gfxEndCursor(cursor == LEVEL, "Level");
         gfxStartCursor(56, 53);
         gfxPrint(level_cv);
         gfxEndCursor(cursor == LEVEL_CV, false, level_cv.InputName(), "Gain CV");
@@ -323,7 +324,7 @@ public:
 
         gfxIcon(35, 53, LOOP_ICON);
         gfxStartCursor(44, 53);
-        gfxPrint(loop_mode == ONCE ? "One" : loop_mode == REPEAT ? "Rpt" : "P/P");
+        gfxPrint(loop_mode == LoopMode::ONCE ? "One" : loop_mode == LoopMode::REPEAT ? "Rpt" : "P/P");
         gfxEndCursor(cursor == LOOP_MODE, "LoopMode");
         break;
     }
@@ -337,6 +338,7 @@ public:
     } else if (EditMode() && cursor == RATE) {
       pitch_cv = !pitch_cv;
     } else {
+      newdigate::PlaybackCriticalSection lock;
       const Request next = TransportActive() ? REQ_RELEASE : REQ_PLAY;
       file_sh_lag.store(0);
       request.store(next);
@@ -360,7 +362,7 @@ public:
       SetTimedLabel(file_sh ? "File S&H" : "File Live");
     } else if (cursor == REVERSE) {
       reverse = !reverse;
-      SetTimedLabel(PlaybackReverse() ? "Reverse" : "Forward");
+      SetTimedLabel(reverse ? "Reverse" : "Forward");
     } else {
       CursorToggle();
       if (cursor == SAMPLE && EditMode() && error_label) SetTimedLabel(error_label);
@@ -390,7 +392,7 @@ public:
       case SAMPLE_CV: sample_cv.ChangeSource(direction); break;
       case RATE: playrate = constrain(int(playrate) + direction, 0, 400); break;
       case RATE_CV: playrate_cv.ChangeSource(direction); break;
-      case LEVEL: level = constrain(level + direction, -90, 12); break;
+      case LEVEL: level = constrain(level + direction, LVL_MIN_DB, 12); break;
       case FADE:
         fade_index = constrain(int(fade_index) + direction, 0, FADE_MAX_INDEX);
         player.setRegionFadeFrames(FadeFrames(FadeMillis()));
@@ -398,7 +400,7 @@ public:
       case LEVEL_CV: level_cv.ChangeSource(direction); break;
       case TRIGGER_CV: trigger_cv.ChangeSource(direction); break;
       case TRIGGER_MODE: transport = constrain(transport + direction, 0, 2); break;
-      case LOOP_MODE: loop_mode = constrain(loop_mode + direction, 0, 2); break;
+      case LOOP_MODE: loop_mode = constrain(loop_mode + direction, 0, int(LoopMode::PINGPONG)); break;
       case ATTACK: attack = constrain(int(attack) + direction, 0, ENV_MAX_INDEX); break;
       case RELEASE: release = constrain(int(release) + direction, 0, ENV_MAX_INDEX); break;
       case START_POS: start_pos = constrain((int(start_pos) / 10 + direction) * 10, 0, 990); break;
@@ -437,9 +439,9 @@ public:
     file_cv_pending.store(false);
     file_sh_lag.store(0);
     transport = constrain(int(transport), 0, 2);
-    loop_mode = constrain(int(loop_mode), 0, 2);
+    loop_mode = constrain(int(loop_mode), 0, int(LoopMode::PINGPONG));
     playrate = min(playrate, uint16_t(400));
-    level = constrain(int(level), -90, 12);
+    level = constrain(int(level), LVL_MIN_DB, 12);
     start_pos = min(start_pos, uint16_t(999));
     length_pos = constrain(int(length_pos), 1, 1000);
     attack = min(attack, uint8_t(ENV_MAX_INDEX));
@@ -459,9 +461,8 @@ private:
     RATE, RATE_CV, FADE, TRIGGER_MODE, LOOP_MODE, LEVEL, LEVEL_CV, NUM_PARAMS
   };
   enum { RETRIG, GATE, TOGGLE };
-  enum { ONCE, REPEAT, PINGPONG };
+  using LoopMode = AudioRegionPlayer_F32::LoopMode;
   enum Request : uint8_t { REQ_NONE, REQ_PLAY, REQ_RELEASE, REQ_STOP };
-
 
   static constexpr int FOLDER_COUNT = 100, FILES_PER_FOLDER = 100;
   static constexpr int ENV_MAX_INDEX = 189;
@@ -473,7 +474,7 @@ private:
   uint16_t sample = 0, sample_mod = 0;
   uint16_t playrate = 100, start_pos = 0, length_pos = 1000; // tenths of percent for region
   int8_t level = -3;
-  uint8_t transport = RETRIG, loop_mode = ONCE;
+  uint8_t transport = RETRIG, loop_mode = LoopMode::ONCE;
   bool folder_only = false, file_sh = false, pitch_cv = false, reverse = false;
   uint8_t fade_index = 0; // Off by default.
   uint8_t attack = 0, release = 5; // Indices into EnvelopeMillis().
@@ -484,6 +485,7 @@ private:
   AudioMixer4_F32 mixer[2];
 
   std::atomic<Request> request{REQ_NONE};
+  std::atomic<Request> active_request{REQ_NONE};
   std::atomic<float> held_file_cv{0.0f};
   std::atomic<bool> file_selection_dirty{true};
   std::atomic<bool> file_cv_pending{false};
@@ -494,16 +496,15 @@ private:
   bool prev_gate = false;
   volatile bool armed = false, starting = false;
   bool ready = false, index_dirty = true;
-  uint16_t folder_files[FOLDER_COUNT] = {};
+  uint8_t folder_files[FOLDER_COUNT] = {};
   bool folder_present[FOLDER_COUNT] = {};
   int total_files = 0;
   int loaded_sample = -1;
   uint8_t loaded_folder = 0;
   int failed_sample = -1;
   uint8_t failed_folder = 0;
-  char loaded_path[280] = {};
+  char loaded_path[280] = {}, name_label[9] = {};
   const char* error_label = nullptr;
-  char loaded_name[256] = {}, name_label[9] = {};
   bool scrolling = false;
   uint32_t scroll_start = 0;
 
@@ -522,14 +523,18 @@ private:
       if (delayed != REQ_NONE) return delayed == REQ_PLAY;
     }
     const Request pending = request.load();
-    return deferred_request.load() == REQ_PLAY || pending == REQ_PLAY ||
-           (pending == REQ_NONE && (armed || starting) && !player.isReleasing());
+    if (pending != REQ_NONE) return pending == REQ_PLAY;
+    const Request active = active_request.load();
+    if (active != REQ_NONE) return active == REQ_PLAY;
+    return deferred_request.load() == REQ_PLAY ||
+           ((armed || starting) && !player.isReleasing());
   }
 
-  void StopPlayback() {
+  void StopPlayback(bool close_file = false) {
     deferred_request = REQ_NONE;
     armed = false;
-    player.stop();
+    if (close_file) player.close();
+    else player.stop();
   }
 
   void SelectSample(float cv, bool apply_cv = true) {
@@ -577,7 +582,7 @@ private:
     return index < 100 ? unsigned(index) * 10 : 1000 + unsigned(index - 100) * 100;
   }
 
-  void PrintCompact(const char* text) {
+  void gfxPrintCompact(const char* text) {
     int x = gfxGetPrintPosX();
     const int y = gfxGetPrintPosY();
     for (; *text; ++text) {
@@ -594,16 +599,14 @@ private:
     gfxPos(x, y);
   }
 
-  void PrintRegionValue(int value) {
-    char buf[4];
-    snprintf(buf, sizeof(buf), "%3d", constrain((value + 5) / 10, 0, 100));
-    PrintCompact(buf);
+  void gfxPrintCompact(unsigned value, int width, bool zero_pad = false) {
+    char buf[6];
+    snprintf(buf, sizeof(buf), zero_pad ? "%0*u" : "%*u", width, value);
+    gfxPrintCompact(buf);
   }
 
-  void PrintEnvelopeValue(uint8_t index) {
-    char buf[6];
-    snprintf(buf, sizeof(buf), "%4u", EnvelopeMillis(index));
-    PrintCompact(buf);
+  void gfxPrintRegionValue(int value) {
+    gfxPrintCompact(constrain((value + 5) / 10, 0, 100), 3);
   }
 
   unsigned FadeMillis() const {
@@ -700,8 +703,6 @@ private:
     loaded_folder = bank;
     loaded_sample = index;
     snprintf(loaded_path, sizeof(loaded_path), "%s", filename);
-    const char* name = strrchr(filename, '/') + 1;
-    snprintf(loaded_name, sizeof(loaded_name), "%.*s", int(strlen(name) - 4), name);
     scrolling = false;
     ready = true;
     failed_sample = -1;
@@ -737,8 +738,7 @@ private:
       return;
     }
     const int start = StartPosition(), length = RegionLength();
-    const float rate = reverse ? -rate_mod : rate_mod;
-    if (!player.startRegion(filename, start, length, rate,
+    if (!player.startRegion(filename, start, length, SignedRate(),
                             FadeFrames(FadeMillis()), loop_mode,
                             FadeFrames(EnvelopeMillis(attack)), true)) {
       // A natural seam may have started since the mainloop checked.
@@ -757,7 +757,7 @@ private:
       scrolling = false;
       return "Sample";
     }
-    if (!ready || loaded_folder != folder || loaded_sample != sample || !loaded_name[0]) {
+    if (!ready || loaded_folder != folder || loaded_sample != sample || !loaded_path[0]) {
       scrolling = false;
       return nullptr;
     }
@@ -765,14 +765,15 @@ private:
       scroll_start = millis();
       scrolling = true;
     }
-    const size_t len = strlen(loaded_name);
+    const char* name = strrchr(loaded_path, '/') + 1;
+    const size_t len = min(size_t(255), strlen(name) - 4);
     size_t offset = 0;
     if (len > 8) {
       const size_t last = len - 8;
       const uint32_t t = (millis() - scroll_start) % (1600 + 250 * last);
       if (t >= 800) offset = min(last, size_t(1 + (t - 800) / 250));
     }
-    snprintf(name_label, sizeof(name_label), "%.8s", loaded_name + offset);
+    snprintf(name_label, sizeof(name_label), "%.*s", int(min(size_t(8), len - offset)), name + offset);
     return name_label;
   }
 };

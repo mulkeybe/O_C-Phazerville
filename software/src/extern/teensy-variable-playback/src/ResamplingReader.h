@@ -162,7 +162,7 @@ public:
             } else if (!file.seek(offset)) {
                 return PlaybackLoadError::FileIO;
             }
-            const bool ok = file.read(buf, count) == int(count);
+            const bool ok = static_cast<size_t>(file.read(buf, count)) == count;
             fileLoadProgress();
             return ok ? PlaybackLoadError::None : PlaybackLoadError::FileIO;
         };

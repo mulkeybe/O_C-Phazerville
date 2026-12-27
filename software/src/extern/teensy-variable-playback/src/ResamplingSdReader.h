@@ -110,15 +110,12 @@ public:
           _play_state = PLAYING;
     }
 
-    IndexableSDFile<BUFFER_SIZE_SD, BUFFER_COUNT_SD>* createSourceBuffer() override {
-        File f = open(_filename);
-        if (!playbackRAM2Available(sizeof(Buffer))) return nullptr;
-        auto* buffer = new (std::nothrow) Buffer(_filename, _sd, f);
-        if (buffer) buffer->setPreloadProgress(_loadProgress, _loadContext);
-        return buffer;
+    Buffer* createSourceBuffer() override {
+        File file = open(_filename);
+        return createSourceBuffer(file);
     }
 
-    IndexableSDFile<BUFFER_SIZE_SD, BUFFER_COUNT_SD>* createSourceBuffer(File& file) override {
+    Buffer* createSourceBuffer(File& file) override {
         if (reusableBuffer) {
             Buffer* buffer = reusableBuffer;
             reusableBuffer = nullptr;

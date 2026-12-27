@@ -54,13 +54,10 @@ public:
       bounce = !trigger && mode == PINGPONG && !heads[old].bounce;
       nextRate = bounce ? -rate : rate;
       const Head& standby = heads[1 - old];
-      const bool standbyMatches = standby.prepared && standby.start == start &&
-          standby.length == length && !strcmp(standby.path, path) &&
-          sameDirection(standby.rate, nextRate);
+      const bool standbyMatches = standby.preparedFor(path, start, length, nextRate);
       next = overlap || standbyMatches ? 1 - old : old;
       Head& h = heads[next];
-      usePrepared = h.prepared && h.start == start && h.length == length &&
-                    !strcmp(h.path, path) && sameDirection(h.rate, nextRate);
+      usePrepared = h.preparedFor(path, start, length, nextRate);
       // Claim the silent standby before any file IO; the audio ISR cannot
       // promote it for a natural loop while we are preparing a new file.
       h.prepared = false;
@@ -226,7 +223,7 @@ public:
       releasing = false;
     }
     disableResponse();
-    for (auto& h : heads) h.reader.stop();
+    heads[current].reader.stop();
     clear(heads[1 - current]);
     retryAt = millis();
     enableResponse();
@@ -235,7 +232,7 @@ public:
   void close() {
     stop();
     disableResponse();
-    for (auto& h : heads) clear(h);
+    clear(heads[current]);
     enableResponse();
   }
 
@@ -365,6 +362,11 @@ private:
     float rate = 1.0f;
     volatile bool active = false, prepared = false;
     bool retire = false, loaded = false, bounce = false, loopCaptured = false;
+
+    bool preparedFor(const char* file, int regionStart, int regionLength, float playbackRate) const {
+      return prepared && start == regionStart && length == regionLength &&
+             !strcmp(path, file) && sameDirection(rate, playbackRate);
+    }
   };
 
   Head heads[2];
@@ -468,6 +470,7 @@ private:
     h.reader.stop();
     if (!h.reader.setPlaybackRegion(first, last)) {
       error = LoadError::BadWav;
+      clear(h);
       return false;
     }
     h.reader.setPlaybackRate(rate);
@@ -481,6 +484,7 @@ private:
     if (!h.reader.isPlaying()) {
       error = h.reader.getPreloadError();
       if (error == LoadError::None) error = LoadError::FileIO;
+      clear(h);
       return false;
     }
     h.start = start;

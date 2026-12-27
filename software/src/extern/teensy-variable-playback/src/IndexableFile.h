@@ -228,8 +228,15 @@ public:
 			}
 			nextIdx <<= buffer_to_index_shift;
 			
-			if (doLoad)
-				loadBuffer(reload, nextIdx);
+			if (doLoad) {
+                // An exact EOF boundary is not a failed SD read.
+                if (uint64_t(nextIdx) * element_size >= _file.size())
+                    break;
+                // Keep the old index and queue position on failure so the
+                // next reload can retry the same block.
+                if (!loadBuffer(reload, nextIdx))
+                    break;
+            }
 
 //			if (nopBuffer != bufferAction) // do stuff to buffer ordering
 			{
@@ -270,7 +277,7 @@ public:
 	{
 		PlaybackCriticalSection lock;
 		for (size_t n = 0; n < _buffer_count; ++n)
-			_buffers[n]->status = loaded;
+			_buffers[n]->status = _buffers[n]->buffer_size > 0 ? loaded : unused;
 	}
 	
 	void getStatus(char* buf)
@@ -564,7 +571,7 @@ public:
 
     void close() {
 		// close file if open
-        if (_file.available()) {
+        if (_file) {
             _file.close();
         }
 
