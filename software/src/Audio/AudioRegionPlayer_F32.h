@@ -492,13 +492,14 @@ private:
   }
 
   static void render(Head& h, float* left, float* right, unsigned count) {
-    int16_t samples[8][AUDIO_BLOCK_SAMPLES];
-    void* data[8];
     const int channels = h.reader.getNumChannels();
     if (channels < 1 || channels > 8) {
       h.active = false;
       return;
     }
+    // Reserve scratch space for the actual file channels, not the maximum.
+    int16_t samples[channels][AUDIO_BLOCK_SAMPLES];
+    void* data[channels];
     for (int ch = 0; ch < channels; ++ch) data[ch] = samples[ch];
     const unsigned n = h.reader.read(data, count);
     for (unsigned i = 0; i < n; ++i) {

@@ -503,9 +503,7 @@ private:
         return getSourceBufferValue(_samples_to_start(fileFrame) + channel);
     }
 
-    float regionInterpolated(double pos, int channel) {
-        const int64_t frame = int64_t(floor(pos));
-        const float f = pos - double(frame);
+    float regionInterpolated(int64_t frame, float f, int channel) {
         const int16_t b = regionSample(frame, channel);
         if (!f || _interpolationType == resampleinterpolation_none) return b;
         const int16_t c = regionSample(frame + 1, channel);
@@ -522,9 +520,12 @@ private:
         unsigned int count = 0;
         for (; count < nsamples && _regionPosition >= 0.0 &&
                _regionPosition < length; ++count) {
+            // The playhead is within the region, so truncation is equivalent to floor.
+            const uint32_t frame = uint32_t(_regionPosition);
+            const float f = _regionPosition - double(frame);
             for (int ch = 0; ch < _numChannels; ++ch)
                 static_cast<int16_t*>(buf[ch])[count] =
-                    int16_t(regionInterpolated(_regionPosition, ch));
+                    int16_t(regionInterpolated(frame, f, ch));
             _regionPosition += _playbackRate;
         }
         if (_regionPosition < 0.0)
