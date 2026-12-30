@@ -81,10 +81,10 @@ public:
     prev_gate = gate;
     if (reverse_cv.Clock()) reverse = !reverse;
 
-    float rate = 0.01f * playrate;
-    if (pitch_cv) rate *= PitchToRatio(playrate_cv.In());
-    else rate += playrate_cv.InF(0.0f);
-    rate_mod = constrain(rate, 0.0f, 4.0f);
+    const float rate = pitch_cv
+        ? PitchToRatio(pitch_offset * 128 + playrate_cv.In())
+        : 0.01f * playrate + playrate_cv.InF(0.0f);
+    rate_mod = constrain(rate * fine_ratio, 0.0f, 4.0f);
     if (ready) player.setPlaybackRate(SignedRate());
 
     float gain = dbToScalar(level) + level_cv.InF(0.0f);
@@ -286,46 +286,55 @@ public:
     switch (option_cursor) {
       case RATE:
       case RATE_CV:
-      case FADE:
+      case FINE_TUNE:
         gfxIcon(1, 53, pitch_cv ? VOCT_ICON : GAUGE_ICON);
-        gfxStartCursor(12, 53);
-        gfxPrintCompact(playrate, 3);
+        gfxStartCursor(11, 53);
+        if (pitch_cv) gfxPrintSignedCompact(pitch_offset);
+        else gfxPrintCompact(playrate, 3);
         gfxEndCursor(cursor == RATE, true, nullptr, pitch_cv ? "V/Oct" : "Rate");
-        gfxStartCursor(23, 53);
+        gfxStartCursor(24, 53);
         gfxPrint(playrate_cv);
-        gfxEndCursor(cursor == RATE_CV, false, playrate_cv.InputName(), "RateCV");
+        gfxEndCursor(cursor == RATE_CV, false, playrate_cv.InputName(), pitch_cv ? "PitchCV" : "RateCV");
 
-        gfxIcon(33, 53, XFADE_ICON);
+        gfxIcon(33, 53, PhzIcons::tuner);
         gfxStartCursor(44, 53);
-        if (fade_index) gfxPrintCompact(FadeMillis(), 3);
-        else gfxPrint("Off");
-        gfxEndCursor(cursor == FADE, "XFade");
+        gfxPrintSignedCompact(fine_tune);
+        gfxEndCursor(cursor == FINE_TUNE, "Tune ct");
         break;
-      case LEVEL:
-      case LEVEL_CV:
-        gfxPrint(1, 53, "Lvl");
-        gfxStartCursor(23, 53);
-        gfxPrintDb(level);
-        gfxEndCursor(cursor == LEVEL, "Level");
-        gfxStartCursor(56, 53);
-        gfxPrint(level_cv);
-        gfxEndCursor(cursor == LEVEL_CV, false, level_cv.InputName(), "Gain CV");
-        break;
-      case TRIGGER_MODE:
+
       case LOOP_MODE:
-        gfxIcon(1, 53, GATE_ICON);
+      case TRIGGER_MODE:
+        gfxIcon(1, 53, LOOP_ICON);
         gfxStartCursor(10, 53);
+        gfxPrint(loop_mode == LoopMode::ONCE ? "One" : loop_mode == LoopMode::REPEAT ? "Rpt" : "P/P");
+        gfxEndCursor(cursor == LOOP_MODE, "LoopMode");
+
+        gfxIcon(33, 53, GATE_ICON);
+        gfxStartCursor(42, 53);
         if (transport == TOGGLE) {
           gfxPrintIcon(PLAY_ICON);
           gfxPrint("/");
           gfxPrintIcon(STOP_ICON);
         } else gfxPrint(transport == GATE ? "Gtd" : "Trg");
         gfxEndCursor(cursor == TRIGGER_MODE, "Mode");
+        break;
 
-        gfxIcon(35, 53, LOOP_ICON);
-        gfxStartCursor(44, 53);
-        gfxPrint(loop_mode == LoopMode::ONCE ? "One" : loop_mode == LoopMode::REPEAT ? "Rpt" : "P/P");
-        gfxEndCursor(cursor == LOOP_MODE, "LoopMode");
+      case FADE:
+      case LEVEL:
+      case LEVEL_CV:
+        gfxIcon(1, 53, XFADE_ICON);
+        gfxStartCursor(10, 53);
+        if (fade_index) gfxPrintCompact(FadeMillis(), 3);
+        else gfxPrint("Off");
+        gfxEndCursor(cursor == FADE, "XFade");
+
+        gfxIcon(33, 53, PhzIcons::speaker);
+        gfxStartCursor(43, 53);
+        gfxPrintSignedCompact(level);
+        gfxEndCursor(cursor == LEVEL, "Level dB");
+        gfxStartCursor(56, 53);
+        gfxPrint(level_cv);
+        gfxEndCursor(cursor == LEVEL_CV, false, level_cv.InputName(), "Gain CV");
         break;
     }
     gfxDisplayInputMapEditor();
@@ -390,8 +399,12 @@ public:
         file_selection_dirty.store(true);
         break;
       case SAMPLE_CV: sample_cv.ChangeSource(direction); break;
-      case RATE: playrate = constrain(int(playrate) + direction, 0, 400); break;
+      case RATE:
+        if (pitch_cv) pitch_offset = constrain(pitch_offset + direction, -48, 24);
+        else playrate = constrain(int(playrate) + direction, 0, 400);
+        break;
       case RATE_CV: playrate_cv.ChangeSource(direction); break;
+      case FINE_TUNE: SetFineTune(fine_tune + direction); break;
       case LEVEL: level = constrain(level + direction, LVL_MIN_DB, 12); break;
       case FADE:
         fade_index = constrain(int(fade_index) + direction, 0, FADE_MAX_INDEX);
@@ -417,7 +430,7 @@ public:
     file_cv_pending.store(false);
     file_sh_lag.store(0);
     StopPlayback();
-    data[0] = PackPackables(folder, sample, sample_cv, playrate, level);
+    data[0] = PackPackables(folder, pack<8>(sample), fine_tune, sample_cv, pack<9>(playrate), pack<7>(pitch_offset), level);
     data[1] = PackPackables(playrate_cv, level_cv, trigger_cv);
     data[2] = PackPackables(start_pos, length_pos, start_cv, length_cv);
     data[3] = PackPackables(reverse_cv, pack<2>(transport), pack<2>(loop_mode),
@@ -426,7 +439,7 @@ public:
   }
 
   void OnDataReceive(const std::array<uint64_t, CONFIG_SIZE>& data) override {
-    UnpackPackables(data[0], folder, sample, sample_cv, playrate, level);
+    UnpackPackables(data[0], folder, pack<8>(sample), fine_tune, sample_cv, pack<9>(playrate), pack<7>(pitch_offset), level);
     UnpackPackables(data[1], playrate_cv, level_cv, trigger_cv);
     UnpackPackables(data[2], start_pos, length_pos, start_cv, length_cv);
     UnpackPackables(data[3], reverse_cv, pack<2>(transport), pack<2>(loop_mode),
@@ -441,6 +454,8 @@ public:
     transport = constrain(int(transport), 0, 2);
     loop_mode = constrain(int(loop_mode), 0, int(LoopMode::PINGPONG));
     playrate = min(playrate, uint16_t(400));
+    pitch_offset = constrain(int(pitch_offset), -48, 24);
+    SetFineTune(fine_tune);
     level = constrain(int(level), LVL_MIN_DB, 12);
     start_pos = min(start_pos, uint16_t(999));
     length_pos = constrain(int(length_pos), 1, 1000);
@@ -458,7 +473,7 @@ private:
   enum Cursor {
     FOLDER, SAMPLE, FILE_SH, SAMPLE_CV, TRIGGER_CV, REVERSE, REVERSE_CV,
     START_POS, START_CV, LENGTH_POS, LENGTH_CV, ATTACK, RELEASE,
-    RATE, RATE_CV, FADE, TRIGGER_MODE, LOOP_MODE, LEVEL, LEVEL_CV, NUM_PARAMS
+    RATE, RATE_CV, FINE_TUNE, LOOP_MODE, TRIGGER_MODE, FADE, LEVEL, LEVEL_CV, NUM_PARAMS
   };
   enum { RETRIG, GATE, TOGGLE };
   using LoopMode = AudioRegionPlayer_F32::LoopMode;
@@ -473,7 +488,7 @@ private:
   uint8_t folder = 0, folder_mod = 0;
   uint16_t sample = 0, sample_mod = 0;
   uint16_t playrate = 100, start_pos = 0, length_pos = 1000; // tenths of percent for region
-  int8_t level = -3;
+  int8_t pitch_offset = 0, fine_tune = 0, level = -3;
   uint8_t transport = RETRIG, loop_mode = LoopMode::ONCE;
   bool folder_only = false, file_sh = false, pitch_cv = false, reverse = false;
   uint8_t fade_index = 0; // Off by default.
@@ -492,7 +507,7 @@ private:
   std::atomic<uint8_t> file_sh_lag{0};
   std::atomic<Request> file_sh_request{REQ_NONE};
   std::atomic<Request> deferred_request{REQ_NONE};
-  volatile float rate_mod = 1.0f;
+  volatile float rate_mod = 1.0f, fine_ratio = 1.0f;
   bool prev_gate = false;
   volatile bool armed = false, starting = false;
   bool ready = false, index_dirty = true;
@@ -593,6 +608,8 @@ private:
       } else {
         if (*text >= '0' && *text <= '9')
           gfxBitmap(x, y, 3, COMPACT_DIGITS[*text - '0']);
+        else if (*text == '+' || *text == '-')
+          gfxBitmap(x, y, 3, COMPACT_SIGNS[*text == '-']);
         x += 4;
       }
     }
@@ -603,6 +620,17 @@ private:
     char buf[6];
     snprintf(buf, sizeof(buf), zero_pad ? "%0*u" : "%*u", width, value);
     gfxPrintCompact(buf);
+  }
+
+  void gfxPrintSignedCompact(int value) {
+    char buf[5];
+    snprintf(buf, sizeof(buf), value ? "%+3d" : "%3d", value);
+    gfxPrintCompact(buf);
+  }
+
+  void SetFineTune(int cents) {
+    fine_tune = constrain(cents, -50, 50);
+    fine_ratio = SemitonesToRatio(0.01f * fine_tune);
   }
 
   void gfxPrintRegionValue(int value) {
